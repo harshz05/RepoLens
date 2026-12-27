@@ -40,6 +40,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-025: Explicit CORS Origin Allow-List](#adr-025-explicit-cors-origin-allow-list)
 - [ADR-026: Central Redaction & Rule-Failure Reporting in the Registry](#adr-026-central-redaction--rule-failure-reporting-in-the-registry)
 - [ADR-027: Logical-Line Scanning for Pattern Rules](#adr-027-logical-line-scanning-for-pattern-rules)
+- [ADR-028: Completed Snapshots and Repository-Scoped Resource Lookups](#adr-028-completed-snapshots-and-repository-scoped-resource-lookups)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -489,6 +490,23 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 8. **Consequences:** Multi-line calls are detected with accurate start/end lines.
 9. **When We Would Reconsider:** Migrating high-value rules (subprocess, SQL) to AST queries for true argument-level analysis.
 10. **Interview-Ready Explanation:** *"Line-based regex misses multi-line calls, and whole-file regex gives bad line numbers. Joining physical lines into bounded logical lines fixed the common case cheaply, and AST queries are the planned upgrade."*
+
+---
+
+### ADR-028: Completed Snapshots and Repository-Scoped Resource Lookups
+
+- **Status** — Implemented in M4.
+- **Context and problem** — Analysis progress is persisted while ingestion runs. Selecting versions by processing time alone could expose partially indexed files or choose different versions across database engines. Several nested API lookups matched a record ID without checking its repository.
+- **Chosen solution** — Default code-intelligence reads and audit dispatch select the latest completed snapshot. Ingestion status is read from analysis runs separately. Explicit chat session, audit, and symbol lookups verify the requested repository. Symbol neighbors are confined to the symbol's completed snapshot.
+- **Why this approach was selected** — Existing relational keys can enforce the scope in the query, and the existing completion state can govern what readers see. Both changes fit the current schema and SQLite development workflow.
+- **Alternatives considered** — Keep independent latest-version queries and filter their results in each caller, or introduce a separate published-version pointer on every repository.
+- **Why alternatives were rejected** — Per-caller filtering would duplicate the selection rule. A published-version pointer would require a migration and transactional pointer updates. The first read-path correction only needed the existing completion state.
+- **Implementation details** — `latest_completed_snapshot` in `packages/db/snapshots.py` filters by repository and status and explicitly sorts null processing timestamps last. `apps/api/app/api/v1/repositories.py` uses it for repository views, graph, search, reindex, and audit selection. The router joins audit and symbol records to their owning repository. `packages/code_intel/rag/service.py` verifies a supplied chat session before retrieval. `tests/test_repository_snapshots.py` covers mixed snapshot states and repository membership at the API boundary.
+- **Trade-offs and limitations** — The repository detail can show a failed or running analysis alongside the previous successful snapshot. Older completed rows without a processing timestamp remain readable. Repository membership checks do not authenticate the caller or grant user-level permissions.
+- **Scalability implications** — Selection is bounded to one version row, and relational predicates keep scoping in SQL. Repository listing still queries per repository. Measure that path before adding a composite index or batched selection query.
+- **Consequences** — Reindex and audit dispatch require a completed snapshot. Explicit IDs outside the requested repository produce the same 404 as a missing record. Ingestion still needs its own publication and retry work.
+- **When we should reconsider** — Revisit a published-version pointer if the product needs separate active snapshots by branch or atomic promotion of replacement indexes independently of analysis completion.
+- **Interview explanation** — “RepoLens separates ingestion status from what users can query. Readers select completed snapshots, and nested lookups constrain the record through its repository relationship. This gives the UI stable evidence while work is running and makes scope part of the database query.”
 
 ---
 

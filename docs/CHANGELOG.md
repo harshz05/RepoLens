@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Snapshot and resource scoping
+
+- Read indexed data and dispatch audits against completed snapshots. Show ingestion progress separately in repository detail.
+- Validate repository membership for explicit audit, symbol, and chat-session lookups. Keep symbol dependency results within the same snapshot. See ADR-028.
+
 ## Sprint 2 — Security engine hardening
 - Central redaction + rule-failure reporting in the registry (ADR-026).
 - Logical-line scanning for multi-line calls (ADR-027).

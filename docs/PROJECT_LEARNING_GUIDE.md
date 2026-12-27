@@ -1,0 +1,49 @@
+# RepoLens project learning guide
+
+Follow the source links while studying each flow. The architecture document includes proposed work, and the ADRs explain the decisions made along the way.
+
+## M1 · Repository ingestion
+
+- **Purpose and use case** — Index a known checkout so a developer can inspect an unfamiliar codebase without running its application.
+- **Flow and data** — The ingest endpoint records a repository, version, and run. The worker shallow-clones the branch, reads the commit, filters source candidates, persists file records and content, invokes the code-intelligence stages, and publishes progress events. The browser consumes those events through an EventSource. Follow [`ingest_repository`](../apps/api/app/api/v1/repositories.py), [`run_ingestion_pipeline`](../services/worker/ingestion_worker.py), and [`scan_repository_files`](../packages/code_intel/file_filter.py).
+- **Implementation and trade-offs** — File hashes capture content identity, and a version groups the derived records. FastAPI background tasks and a process-local subscriber map keep local setup small. The broker has no durable replay, and worker retries and publication remain areas of M4 work.
+- **Interview question** — Why store runs separately from versions? A run describes the work and its progress. A version links the evidence produced for a particular checkout.
+
+## M2 · Tree-sitter and dependency graphs
+
+- **Purpose and use case** — Find a symbol's definition and use the dependency graph to explore where the symbol is called.
+- **Flow and data** — The parser registry maps extensions to Tree-sitter grammars. AST traversal creates normalized symbols and raw call and import references. The graph builder indexes symbols by qualified name, file, short name, and class methods, then resolves references and emits edges. The worker persists edges and the graph API serves them to React Flow. Trace [`ParserRegistry`](../packages/code_intel/parsers/registry.py), [`PythonTreeSitterParser.parse`](../packages/code_intel/parsers/python_parser.py), [`TypeScriptTreeSitterParser.parse`](../packages/code_intel/parsers/typescript_parser.py), and [`DependencyGraphBuilder.resolve_dependencies`](../packages/code_intel/graph/builder.py).
+- **Implementation and trade-offs** — A qualified name combines the file path and lexical scope. Static resolution provides useful navigation with incomplete knowledge of runtime dispatch. The current TypeScript import extraction and heuristic edge accuracy still have known gaps.
+- **Interview question** — Why resolve edges in a second pass? Once symbols from all files are indexed, a call can link to a declaration discovered later in the scan.
+
+## M3 · Chunking, embeddings, and hybrid retrieval
+
+- **Purpose and use case** — Search by an identifier, a file path, or a description such as “where do we load configuration?”
+- **Flow and data** — `ASTAwareChunker.chunk_file` cuts source at symbol ranges and collects module-scope gaps. Large symbols use overlapping line windows. The embedding provider formats text for indexing, and vectors and source ranges are stored on `CodeChunk`. Search prepares a query vector and runs the configured retrieval signals. [Chunker](../packages/code_intel/chunking/chunker.py) · [Provider](../packages/code_intel/embeddings/provider.py) · [Database models](../packages/db/models.py)
+- **Algorithms and trade-offs** — The keyword and symbol signals use string matching, and the semantic signal ranks cosine similarity in Python. Weighted reciprocal rank fusion adds `weight / (60 + rank)` per signal for each chunk ID. Ranking by position combines signals with different score scales. The deterministic hash provider makes offline tests repeatable. The current provider labels do not distinguish every fallback, and full candidate scans limit scale. [Exact matching](../packages/code_intel/retrieval/exact_matcher.py) · [Semantic ranking](../packages/code_intel/retrieval/semantic_search.py) · [Fusion](../packages/code_intel/retrieval/hybrid_engine.py)
+- **Interview question** — Why blend exact and semantic retrieval? Exact matching preserves known symbol names, while semantic ranking gives a natural-language query a way to surface similarly described code.
+
+### RAG and citations
+
+- **Purpose and use case** — Help a developer follow a code path from a natural-language question to inspectable source.
+- **Flow and data** — `CodebaseRAGService.chat` retrieves chunks with one-hop graph summaries, fences repository text in the prompt, and calls Gemini or generates an offline template response. The citation validator looks up files and line ranges, and the service persists messages, retrieval metadata, and citations. [RAG service](../packages/code_intel/rag/service.py) · [Graph context](../packages/code_intel/retrieval/context_expansion.py) · [Prompt builder](../packages/code_intel/rag/prompt_builder.py) · [Citation validator](../packages/code_intel/rag/citation_validator.py)
+- **Trade-off and interview question** — What can a validated citation prove today? It can identify an indexed file and a normalized line range. Whether the cited code supports a particular claim requires additional validation. The current service can also attach retrieval citations when no generated citation validates.
+
+## M4 · Security, quality, and reviewable evidence
+
+### Audit pipeline and graph reachability
+
+- **Purpose and use case** — Review potential security and maintainability issues in a repository with source locations and context.
+- **Flow and data** — `run_audit_pipeline` loads stored source in batches, reparses supported files, runs registered rules and quality checks, and uses the stored dependency graph to enrich findings. The registry redacts reported evidence and records rule exceptions. Findings and health scores are persisted for the dashboard. [Audit worker](../services/worker/audit_worker.py) · [Registry](../packages/code_intel/security/registry.py) · [Dashboard](../apps/web/components/SecurityAuditDashboard.tsx)
+- **Algorithms and trade-offs** — Quality analysis includes syntax-based complexity, nesting, fan-in and fan-out, and Tarjan's strongly connected components for file-level cycles. Security reachability reverse-traverses call edges with a depth cap from a finding's containing symbol to a recognized entrypoint. Pattern matches and call reachability provide evidence for review, while data-flow analysis would be needed to establish where an input travels. [Complexity](../packages/code_intel/quality/complexity.py) · [Coupling](../packages/code_intel/quality/coupling.py) · [Graph reachability](../packages/code_intel/security/graph_analyzer.py)
+- **Interview question** — Why scan stored source alongside chunks? Chunks add headers and can overlap. Stored source provides the indexed file's line coordinates for reproducible evidence.
+
+### Completed snapshots and resource scoping
+
+- **Purpose and use case** — Keep the previous successful index available while another attempt is running or after it fails. Keep explicitly requested evidence linked to the repository named in the request.
+- **Flow and data** — A shared version query filters on repository and completion status before ordering by processing time. An independent analysis-run query provides progress in repository detail. Explicit lookup paths join through the version or use a repository foreign key on the record. Neighbor edges use a subquery of symbols from the selected snapshot. [Snapshot query](../packages/db/snapshots.py) · [Repository routes](../apps/api/app/api/v1/repositories.py) · [ADR-028](ARCHITECTURE_DECISIONS.md#adr-028-completed-snapshots-and-repository-scoped-resource-lookups)
+- **Trade-off and interview question** — Why put the filter into SQL? The predicate enforces the same rule at retrieval time and allows the database to limit the result before loading it. The current rule applies to the repository as a whole, with no branch-specific published pointer.
+
+## M5 · Change impact analysis
+
+Change impact is planned. The current building blocks are source ranges, version records, inbound dependency edges, and the audit's bounded graph traversal. The [architecture design](ARCHITECTURE.md#11-change-impact-analysis-engine) describes the intended flow. Implementation details and interview questions belong here once the feature is delivered.

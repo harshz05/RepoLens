@@ -700,6 +700,10 @@ RepoLens selects **Server-Sent Events (SSE)** over WebSockets and HTTP Polling.
 
 The FastAPI Control Plane exposes RESTful endpoints and SSE streams.
 
+#### Implemented snapshot and resource scoping
+
+Repository detail, graph, search, chat, reindex, and default audit routes use completed snapshots. Repository detail reports the latest analysis run separately, so a failed or running analysis can appear beside the previous successful index. Explicit audit, symbol, and chat-session lookups verify repository membership. See [ADR-028](ARCHITECTURE_DECISIONS.md#adr-028-completed-snapshots-and-repository-scoped-resource-lookups).
+
 ### Key API Endpoints
 
 #### 1. Repository Management & Ingestion

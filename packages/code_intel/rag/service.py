@@ -3,15 +3,15 @@ import json
 import httpx
 from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select
 
 from packages.db.models import (
     Repository,
-    RepositoryVersion,
     ChatSession,
     ChatMessage,
     Citation,
 )
+from packages.db.snapshots import latest_completed_snapshot
 from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
 from packages.code_intel.rag.prompt_builder import PromptBuilder
 from packages.code_intel.rag.citation_validator import CitationValidator
@@ -42,15 +42,19 @@ class CodebaseRAGService:
         if not repo:
             raise ValueError("Repository not found")
 
-        ver_stmt = (
-            select(RepositoryVersion)
-            .where(RepositoryVersion.repository_id == repository_id)
-            .order_by(desc(RepositoryVersion.processed_at))
-        )
-        ver_res = await session.execute(ver_stmt)
-        latest_ver = ver_res.scalars().first()
+        latest_ver = await latest_completed_snapshot(session, repository_id)
         if not latest_ver:
             raise ValueError("No analyzed version found for this repository")
+
+        chat_sess = None
+        if chat_session_id is not None:
+            sess_stmt = select(ChatSession).where(
+                ChatSession.id == chat_session_id,
+                ChatSession.repository_id == repository_id,
+            )
+            chat_sess = await session.scalar(sess_stmt)
+            if chat_sess is None:
+                raise ValueError("Chat session not found")
 
         # 2. Execute Hybrid Retrieval
         retrieval_res = await HybridRetrievalEngine.retrieve(
@@ -98,12 +102,6 @@ class CodebaseRAGService:
                 )
 
         # 6. Manage ChatSession
-        chat_sess = None
-        if chat_session_id:
-            sess_stmt = select(ChatSession).where(ChatSession.id == chat_session_id)
-            sess_res = await session.execute(sess_stmt)
-            chat_sess = sess_res.scalar_one_or_none()
-
         if not chat_sess:
             first_words = message.strip().split()[:6]
             title = " ".join(first_words) if first_words else "Architectural Chat"

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc, or_
 
 from packages.db.session import get_async_session, AsyncSessionLocal
+from packages.db.snapshots import latest_completed_snapshot
 from packages.db.models import (
     Repository,
     RepositoryVersion,
@@ -61,6 +62,30 @@ from apps.api.app.schemas import (
 )
 
 router = APIRouter(prefix="/repositories", tags=["Repositories"])
+
+
+async def _latest_analysis_run(db: AsyncSession, repository_id: str) -> AnalysisRun | None:
+    statement = (
+        select(AnalysisRun)
+        .join(RepositoryVersion)
+        .where(RepositoryVersion.repository_id == repository_id)
+        .order_by(AnalysisRun.started_at.desc().nulls_first(), AnalysisRun.id)
+        .limit(1)
+    )
+    return await db.scalar(statement)
+
+
+async def _repository_audit(db: AsyncSession, repository_id: str, audit_id: str) -> AuditRun:
+    statement = (
+        select(AuditRun)
+        .join(RepositoryVersion)
+        .where(AuditRun.id == audit_id, RepositoryVersion.repository_id == repository_id)
+    )
+    audit = await db.scalar(statement)
+    if audit is None:
+        raise HTTPException(status_code=404, detail="Audit run not found")
+    return audit
+
 
 @router.post("/ingest", response_model=IngestRepositoryResponse, status_code=status.HTTP_201_CREATED)
 async def ingest_repository(
@@ -142,16 +167,13 @@ async def list_repositories(db: AsyncSession = Depends(get_async_session)):
 
     summaries = []
     for repo in repos:
-        # Fetch latest version
-        ver_stmt = (
-            select(RepositoryVersion)
-            .where(RepositoryVersion.repository_id == repo.id)
-            .order_by(desc(RepositoryVersion.processed_at))
-        )
-        ver_res = await db.execute(ver_stmt)
-        latest_ver = ver_res.scalars().first()
+        latest_ver = await latest_completed_snapshot(db, repo.id)
 
         latest_status = "PENDING"
+        if latest_ver is None:
+            run = await _latest_analysis_run(db, repo.id)
+            if run is not None:
+                latest_status = run.status
         total_files = 0
         total_loc = 0
         total_symbols = 0
@@ -223,13 +245,7 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    ver_stmt = (
-        select(RepositoryVersion)
-        .where(RepositoryVersion.repository_id == repo.id)
-        .order_by(desc(RepositoryVersion.processed_at))
-    )
-    ver_res = await db.execute(ver_stmt)
-    latest_ver = ver_res.scalars().first()
+    latest_ver = await latest_completed_snapshot(db, repo.id)
 
     files_list = []
     total_symbols = 0
@@ -237,27 +253,20 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
     total_chunks = 0
     analysis_run_data = None
 
-    if latest_ver:
-        # Latest analysis run
-        run_stmt = (
-            select(AnalysisRun)
-            .where(AnalysisRun.repository_version_id == latest_ver.id)
-            .order_by(desc(AnalysisRun.started_at))
+    analysis_run = await _latest_analysis_run(db, repo.id)
+    if analysis_run:
+        analysis_run_data = AnalysisRunSchema(
+            id=analysis_run.id,
+            status=analysis_run.status,
+            current_step=analysis_run.current_step,
+            progress_percentage=analysis_run.progress_percentage,
+            step_details=analysis_run.step_details,
+            error_log=analysis_run.error_log,
+            started_at=analysis_run.started_at,
+            completed_at=analysis_run.completed_at,
         )
-        run_res = await db.execute(run_stmt)
-        analysis_run = run_res.scalars().first()
-        if analysis_run:
-            analysis_run_data = AnalysisRunSchema(
-                id=analysis_run.id,
-                status=analysis_run.status,
-                current_step=analysis_run.current_step,
-                progress_percentage=analysis_run.progress_percentage,
-                step_details=analysis_run.step_details,
-                error_log=analysis_run.error_log,
-                started_at=analysis_run.started_at,
-                completed_at=analysis_run.completed_at,
-            )
 
+    if latest_ver:
         # Files, Symbols, Dependencies, Chunks
         file_stmt = select(File).where(File.repository_version_id == latest_ver.id)
         file_res = await db.execute(file_stmt)
@@ -336,13 +345,7 @@ async def get_repository_graph(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    ver_stmt = (
-        select(RepositoryVersion)
-        .where(RepositoryVersion.repository_id == repo.id)
-        .order_by(desc(RepositoryVersion.processed_at))
-    )
-    ver_res = await db.execute(ver_stmt)
-    latest_ver = ver_res.scalars().first()
+    latest_ver = await latest_completed_snapshot(db, repo.id)
 
     if not latest_ver:
         return RepositoryGraphResponse(
@@ -452,19 +455,33 @@ async def get_symbol_dependencies(
     """
     Get upstream callers and downstream callees for a specific symbol.
     """
-    sym_stmt = select(Symbol).where(Symbol.id == symbol_id)
-    sym_res = await db.execute(sym_stmt)
-    symbol = sym_res.scalar_one_or_none()
-    if not symbol:
+    sym_stmt = (
+        select(Symbol, File)
+        .join(File, Symbol.file_id == File.id)
+        .join(RepositoryVersion)
+        .where(
+            Symbol.id == symbol_id,
+            RepositoryVersion.repository_id == id,
+            RepositoryVersion.status == "COMPLETED",
+        )
+    )
+    result = (await db.execute(sym_stmt)).one_or_none()
+    if result is None:
         raise HTTPException(status_code=404, detail="Symbol not found")
 
-    file_stmt = select(File).where(File.id == symbol.file_id)
-    file_res = await db.execute(file_stmt)
-    file_obj = file_res.scalar_one_or_none()
-    file_path = file_obj.path if file_obj else ""
+    symbol, file_obj = result
+    file_path = file_obj.path
+    snapshot_symbol_ids = (
+        select(Symbol.id)
+        .join(File)
+        .where(File.repository_version_id == file_obj.repository_version_id)
+    )
 
     # Outgoing dependencies (symbol is caller)
-    out_stmt = select(Dependency).where(Dependency.caller_symbol_id == symbol_id)
+    out_stmt = select(Dependency).where(
+        Dependency.caller_symbol_id == symbol_id,
+        Dependency.callee_symbol_id.in_(snapshot_symbol_ids),
+    )
     out_res = await db.execute(out_stmt)
     out_deps = out_res.scalars().all()
 
@@ -476,7 +493,10 @@ async def get_symbol_dependencies(
         callees = callee_res.scalars().all()
 
     # Incoming dependencies (symbol is callee)
-    in_stmt = select(Dependency).where(Dependency.callee_symbol_id == symbol_id)
+    in_stmt = select(Dependency).where(
+        Dependency.callee_symbol_id == symbol_id,
+        Dependency.caller_symbol_id.in_(snapshot_symbol_ids),
+    )
     in_res = await db.execute(in_stmt)
     in_deps = in_res.scalars().all()
 
@@ -571,13 +591,7 @@ async def search_repository(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    ver_stmt = (
-        select(RepositoryVersion)
-        .where(RepositoryVersion.repository_id == repo.id)
-        .order_by(desc(RepositoryVersion.processed_at))
-    )
-    ver_res = await db.execute(ver_stmt)
-    latest_ver = ver_res.scalars().first()
+    latest_ver = await latest_completed_snapshot(db, repo.id)
     if not latest_ver:
         return SearchResponse(query=payload.query, total_results=0, results=[])
 
@@ -823,13 +837,7 @@ async def reindex_repository(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    ver_stmt = (
-        select(RepositoryVersion)
-        .where(RepositoryVersion.repository_id == repo.id)
-        .order_by(desc(RepositoryVersion.processed_at))
-    )
-    ver_res = await db.execute(ver_stmt)
-    latest_ver = ver_res.scalars().first()
+    latest_ver = await latest_completed_snapshot(db, repo.id)
     if not latest_ver:
         raise HTTPException(status_code=400, detail="No analyzed version found to reindex")
 
@@ -886,13 +894,7 @@ async def trigger_repository_audit(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    ver_stmt = (
-        select(RepositoryVersion)
-        .where(RepositoryVersion.repository_id == repo.id)
-        .order_by(desc(RepositoryVersion.processed_at))
-    )
-    ver_res = await db.execute(ver_stmt)
-    latest_ver = ver_res.scalars().first()
+    latest_ver = await latest_completed_snapshot(db, repo.id)
     if not latest_ver:
         raise HTTPException(status_code=400, detail="No analyzed repository version found to audit")
 
@@ -935,13 +937,7 @@ async def get_latest_audit(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    ver_stmt = (
-        select(RepositoryVersion)
-        .where(RepositoryVersion.repository_id == repo.id)
-        .order_by(desc(RepositoryVersion.processed_at))
-    )
-    ver_res = await db.execute(ver_stmt)
-    latest_ver = ver_res.scalars().first()
+    latest_ver = await latest_completed_snapshot(db, repo.id)
     if not latest_ver:
         raise HTTPException(status_code=404, detail="No analyzed repository version found")
 
@@ -1002,11 +998,7 @@ async def get_audit_detail(
     """
     Fetch specific audit run details by audit_id.
     """
-    stmt = select(AuditRun).where(AuditRun.id == audit_id)
-    res = await db.execute(stmt)
-    audit = res.scalar_one_or_none()
-    if not audit:
-        raise HTTPException(status_code=404, detail="Audit run not found")
+    audit = await _repository_audit(db, id, audit_id)
 
     sec_count_stmt = select(func.count(SecurityFinding.id)).where(SecurityFinding.audit_run_id == audit.id)
     sec_res = await db.execute(sec_count_stmt)
@@ -1061,16 +1053,10 @@ async def list_security_findings(
     """
     List security findings for a repository with filtering and pagination.
     """
-    target_audit_id = audit_id
-    if not target_audit_id:
-        # Resolve latest completed audit
-        ver_stmt = (
-            select(RepositoryVersion)
-            .where(RepositoryVersion.repository_id == id)
-            .order_by(desc(RepositoryVersion.processed_at))
-        )
-        ver_res = await db.execute(ver_stmt)
-        latest_ver = ver_res.scalars().first()
+    if audit_id is not None:
+        target_audit_id = (await _repository_audit(db, id, audit_id)).id
+    else:
+        latest_ver = await latest_completed_snapshot(db, id)
         if not latest_ver:
             return []
 
@@ -1154,15 +1140,10 @@ async def list_quality_findings(
     """
     List code quality findings for a repository with filtering and pagination.
     """
-    target_audit_id = audit_id
-    if not target_audit_id:
-        ver_stmt = (
-            select(RepositoryVersion)
-            .where(RepositoryVersion.repository_id == id)
-            .order_by(desc(RepositoryVersion.processed_at))
-        )
-        ver_res = await db.execute(ver_stmt)
-        latest_ver = ver_res.scalars().first()
+    if audit_id is not None:
+        target_audit_id = (await _repository_audit(db, id, audit_id)).id
+    else:
+        latest_ver = await latest_completed_snapshot(db, id)
         if not latest_ver:
             return []
 
