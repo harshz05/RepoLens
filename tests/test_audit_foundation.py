@@ -15,7 +15,8 @@ import uuid
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, event
+from httpx import ASGITransport, AsyncClient
 
 from packages.code_intel.parsers.route_utils import extract_route_info
 from packages.code_intel.parsers.registry import parser_registry
@@ -29,7 +30,10 @@ from packages.db.models import (
     File,
     Symbol,
     SecurityFinding,
+    CodeChunk,
 )
+from packages.db.snapshots import latest_completed_snapshot
+from apps.api.app.main import app
 from services.worker.ingestion_worker import run_ingestion_pipeline
 from services.worker.audit_worker import run_audit_pipeline
 
@@ -236,3 +240,61 @@ async def test_audit_fails_clearly_without_stored_source(local_git_repo):
         audit = (await session.execute(select(AuditRun).where(AuditRun.id == audit_id))).scalar_one()
     assert audit.status == "FAILED"
     assert "Re-ingest" in (audit.error_log or "")
+
+
+async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publication(local_git_repo):
+    original_id = await _ingest(local_git_repo)
+    original_audit_id = await _audit(original_id)
+    async with AsyncSessionLocal() as session:
+        original = await session.get(RepositoryVersion, original_id)
+        repo_id = original.repository_id
+        original_hash = original.commit_hash
+        file_id = await session.scalar(select(File.id).where(File.repository_version_id == original_id))
+
+    async def run_attempt(branch="main", fail_publication=False):
+        async with AsyncSessionLocal() as session:
+            version = RepositoryVersion(
+                repository_id=repo_id, branch=branch, commit_hash=f"pending-{uuid.uuid4().hex}",
+            )
+            session.add(version)
+            await session.flush()
+            run = AnalysisRun(repository_version_id=version.id)
+            session.add(run)
+            await session.commit()
+            version_id, run_id = version.id, run.id
+
+        async with AsyncSessionLocal() as session:
+            if fail_publication:
+                def fail_after_files_were_flushed(sync_session, *_):
+                    if any(isinstance(row, CodeChunk) for row in sync_session.new):
+                        raise RuntimeError("publication failed")
+
+                event.listen(session.sync_session, "before_flush", fail_after_files_were_flushed)
+            await run_ingestion_pipeline(run_id, session)
+        return version_id, run_id
+
+    clone_failure_id, _ = await run_attempt(branch="nonexistent")
+    publication_failure_id, failed_run_id = await run_attempt(fail_publication=True)
+    async with AsyncSessionLocal() as session:
+        assert (await latest_completed_snapshot(session, repo_id)).id == original_id
+        for version_id in (clone_failure_id, publication_failure_id):
+            failed = await session.get(RepositoryVersion, version_id)
+            assert failed.status == "FAILED"
+            assert await session.scalar(select(File.id).where(File.repository_version_id == version_id)) is None
+        assert (await session.get(AnalysisRun, failed_run_id)).error_log == "publication failed"
+
+    replacement_id, run_id = await run_attempt()
+    async with AsyncSessionLocal() as session:
+        replacement = await latest_completed_snapshot(session, repo_id)
+        assert replacement.id == replacement_id
+        assert replacement.commit_hash == original_hash
+        assert await session.get(FileContent, file_id) is not None
+        assert await session.get(AuditRun, original_audit_id) is not None
+        await run_ingestion_pipeline(run_id, session)
+        assert (await session.get(AnalysisRun, run_id)).status == "COMPLETED"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/api/v1/repositories/events/{run_id}")
+        assert response.status_code == 200
+        assert '"step": "COMPLETED"' in response.text
+        assert (await client.get("/api/v1/repositories/events/unknown")).status_code == 404

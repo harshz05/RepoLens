@@ -99,7 +99,7 @@ class Repository(Base):
 class RepositoryVersion(Base):
     __tablename__ = "repository_versions"
     __table_args__ = (
-        UniqueConstraint("repository_id", "commit_hash", name="uq_repo_version"),
+        Index("idx_versions_repository_status_processed", "repository_id", "status", "processed_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid_str)

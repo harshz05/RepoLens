@@ -81,9 +81,15 @@ def get_file_language(file_path: Path) -> str:
 
 def scan_repository_files(repo_dir: Path) -> List[Tuple[Path, str, int, int]]:
     scanned_files: List[Tuple[Path, str, int, int]] = []
+    repo_dir = repo_dir.resolve()
 
     for root, dirs, files in os.walk(repo_dir):
-        dirs[:] = [d for d in dirs if d not in IGNORED_DIRECTORIES]
+        dirs[:] = [
+            name for name in dirs
+            if name not in IGNORED_DIRECTORIES
+            and not (Path(root) / name).is_symlink()
+            and (Path(root) / name).resolve().is_relative_to(repo_dir)
+        ]
 
         for file_name in files:
             full_path = Path(root) / file_name
@@ -93,6 +99,8 @@ def scan_repository_files(repo_dir: Path) -> List[Tuple[Path, str, int, int]]:
                 continue
 
             try:
+                if full_path.is_symlink() or not full_path.resolve().is_relative_to(repo_dir):
+                    continue
                 stat = full_path.stat()
                 byte_size = stat.st_size
 

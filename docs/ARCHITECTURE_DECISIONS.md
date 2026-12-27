@@ -41,6 +41,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-026: Central Redaction & Rule-Failure Reporting in the Registry](#adr-026-central-redaction--rule-failure-reporting-in-the-registry)
 - [ADR-027: Logical-Line Scanning for Pattern Rules](#adr-027-logical-line-scanning-for-pattern-rules)
 - [ADR-028: Completed Snapshots and Repository-Scoped Resource Lookups](#adr-028-completed-snapshots-and-repository-scoped-resource-lookups)
+- [ADR-029: Publish Independent Repository Snapshots Atomically](#adr-029-publish-independent-repository-snapshots-atomically)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -507,6 +508,23 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — Reindex and audit dispatch require a completed snapshot. Explicit IDs outside the requested repository produce the same 404 as a missing record. Ingestion still needs its own publication and retry work.
 - **When we should reconsider** — Revisit a published-version pointer if the product needs separate active snapshots by branch or atomic promotion of replacement indexes independently of analysis completion.
 - **Interview explanation** — “RepoLens separates ingestion status from what users can query. Readers select completed snapshots, and nested lookups constrain the record through its repository relationship. This gives the UI stable evidence while work is running and makes scope part of the database query.”
+
+---
+
+### ADR-029: Publish Independent Repository Snapshots Atomically
+
+- **Status** — Implemented in M4.
+- **Context and problem** — The unique repository and commit pair forced re-ingestion to remove the existing snapshot before the replacement was ready. Progress commits also wrote partial indexes. A failed run could leave a shared placeholder that blocked retries.
+- **Chosen solution** — Each submission gets its own version and run IDs. The worker claims the queued run, builds the index in memory, and commits its artifacts and completed state together. A failed attempt has its own terminal status and cannot replace the completed index.
+- **Why this approach was selected** — The same commit can be re-indexed after a parser change or to restore missing source. Independent versions preserve existing findings, citations, and file IDs. Short progress transactions keep the database available during Git and embedding operations.
+- **Alternatives considered** — Reuse the completed snapshot on the same commit or update it in place. Reuse would address duplicate submissions, while in-place replacement could retain the existing schema.
+- **Why alternatives were rejected** — Reuse would prevent rebuilding existing indexes through ingestion. In-place replacement would invalidate existing evidence or require reconciling changes to prior symbols and file records.
+- **Implementation details** — `services/worker/ingestion_worker.py` stages artifacts and handles rollback. `packages/db/snapshot_migration.py` upgrades the old unique constraint on SQLite and PostgreSQL. `apps/api/app/api/v1/repositories.py` assigns the draft IDs and seeds each SSE connection from persisted run state. `tests/test_audit_foundation.py` exercises failure and retry against a temporary Git repository.
+- **Trade-offs and limitations** — Source, symbols, and vectors are staged in process memory, and repeated publication retains historical indexes. Jobs remain in process. A terminated application can leave an unfinished run, but a new submission starts independently.
+- **Scalability implications** — Publication holds a database write transaction only during persistence. Large repositories need bounded staging, and repeated indexing needs a future retention policy.
+- **Consequences** — An audit pinned to an older snapshot remains accessible. Re-ingestion of the same commit can publish a new index. Late clients can read the terminal progress result.
+- **When we should reconsider** — Introduce durable dispatch or database-backed staging when restart recovery and repository size exceed the local worker model.
+- **Interview explanation** — “A commit identifies Git content, and a snapshot identifies one analysis of that content. I separated those identities so retries never overwrite prior evidence and used one transaction as the publication boundary.”
 
 ---
 

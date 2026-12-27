@@ -49,6 +49,11 @@ Follow the source links while studying each flow. The architecture document incl
 - **Flow and data** — A shared version query filters on repository and completion status before ordering by processing time. An independent analysis-run query provides progress in repository detail. Explicit lookup paths join through the version or use a repository foreign key on the record. Neighbor edges use a subquery of symbols from the selected snapshot. [Snapshot query](../packages/db/snapshots.py) · [Repository routes](../apps/api/app/api/v1/repositories.py) · [ADR-028](ARCHITECTURE_DECISIONS.md#adr-028-completed-snapshots-and-repository-scoped-resource-lookups)
 - **Trade-off and interview question** — Why put the filter into SQL? The predicate enforces the same rule at retrieval time and allows the database to limit the result before loading it. The current rule applies to the repository as a whole, with no branch-specific published pointer.
 
+### Ingestion retry and publication
+
+- **Flow and data** — Each submission creates a new draft snapshot. The worker atomically claims its queued run, resolves the Git commit, builds the analysis records in memory, and writes them with the completed state in one transaction. On failure it rolls back and records the terminal error separately. An SSE client reads the current database state before following live updates. [Worker](../services/worker/ingestion_worker.py) · [Snapshot migration](../packages/db/snapshot_migration.py) · [ADR-029](ARCHITECTURE_DECISIONS.md#adr-029-publish-independent-repository-snapshots-atomically)
+- **Trade-off and interview question** — Why keep multiple snapshots at one commit? New parser or indexing behavior can change the evidence derived from the same Git content. A snapshot identifies one analysis, so findings remain linked to their original records. Independent snapshots consume additional storage, and staging consumes working memory.
+
 ## M5 · Change impact analysis
 
 Change impact is planned. The current building blocks are source ranges, version records, inbound dependency edges, and the audit's bounded graph traversal. The [architecture design](ARCHITECTURE.md#11-change-impact-analysis-engine) describes the intended flow. Implementation details and interview questions belong here once the feature is delivered.

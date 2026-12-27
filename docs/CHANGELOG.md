@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Ingestion retries and snapshot publication
+
+- Publish a complete index in one transaction. Failed attempts preserve earlier source and audit evidence, and the same commit can be re-indexed independently.
+- Resume ingestion progress from persisted state, including jobs that finished before the browser subscribed.
+
 ## M4 — Repository chat sessions
 
 - Start with a clean chat when switching repositories. Retry a rejected stale session once with a fresh session and display other API failures.

@@ -1,10 +1,13 @@
 import asyncio
 import json
+from uuid import uuid4
 from typing import List, Dict, Optional
+from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc, or_
+from sqlalchemy.exc import IntegrityError
 
 from packages.db.session import get_async_session, AsyncSessionLocal
 from packages.db.snapshots import latest_completed_snapshot
@@ -24,6 +27,7 @@ from packages.db.models import (
     QualityFinding,
 )
 from services.worker.ingestion_worker import (
+    analysis_progress,
     validate_github_url,
     parse_repo_owner_name,
     run_ingestion_pipeline,
@@ -97,13 +101,14 @@ async def ingest_repository(
     Ingest a public GitHub repository asynchronously.
     Validates URL, initializes DB records, and launches ingestion worker background task.
     """
-    if not validate_github_url(payload.github_url):
+    url = payload.github_url.strip()
+    if not validate_github_url(url):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid repository URL. Must be a valid public GitHub or GitLab URL (e.g. https://github.com/owner/repo)"
         )
 
-    owner, name = parse_repo_owner_name(payload.github_url)
+    owner, name = parse_repo_owner_name(url)
 
     # Check or create Repository
     stmt = select(Repository).where(Repository.owner == owner, Repository.name == name)
@@ -112,20 +117,28 @@ async def ingest_repository(
 
     if not repo:
         repo = Repository(
-            github_url=payload.github_url,
+            github_url=url,
             owner=owner,
             name=name,
             default_branch=payload.branch,
         )
-        db.add(repo)
-        await db.flush()
+        try:
+            async with db.begin_nested():
+                db.add(repo)
+                await db.flush()
+        except IntegrityError:
+            repo = await db.scalar(stmt)
+            if repo is None:
+                raise
+    if urlsplit(repo.github_url).netloc.lower() != urlsplit(url).netloc.lower():
+        raise HTTPException(status_code=409, detail="Repository namespace is already indexed from a different host")
 
     # Create RepositoryVersion
     repo_version = RepositoryVersion(
         repository_id=repo.id,
-        commit_hash="HEAD",
+        commit_hash=f"pending-{uuid4().hex}",
         branch=payload.branch,
-        status="IN_PROGRESS",
+        status="PENDING",
     )
     db.add(repo_version)
     await db.flush()
@@ -856,6 +869,10 @@ async def reindex_repository(
 @router.get("/events/{analysis_run_id}")
 async def stream_analysis_events(analysis_run_id: str):
     """SSE endpoint streaming live progress events for an analysis run."""
+    async with AsyncSessionLocal() as session:
+        if await session.get(AnalysisRun, analysis_run_id) is None:
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+
     async def event_generator():
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -864,8 +881,25 @@ async def stream_analysis_events(analysis_run_id: str):
 
         EventBroker.subscribe(analysis_run_id, listener)
         try:
+            async with AsyncSessionLocal() as session:
+                run = await session.get(AnalysisRun, analysis_run_id)
+                if run is None:
+                    return
+                latest = analysis_progress(run)
+
+            yield f"data: {json.dumps(latest)}\n\n"
+            if latest["step"] in ("COMPLETED", "FAILED"):
+                return
+
             while True:
-                data = await queue.get()
+                try:
+                    data = await asyncio.wait_for(queue.get(), timeout=15)
+                except TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+                if data["step"] not in ("COMPLETED", "FAILED") and data["progress"] <= latest["progress"]:
+                    continue
+                latest = data
                 yield f"data: {json.dumps(data)}\n\n"
                 if data.get("step") in ("COMPLETED", "FAILED"):
                     break

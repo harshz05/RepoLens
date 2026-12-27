@@ -1,7 +1,9 @@
 import os
 from typing import AsyncGenerator
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from packages.db.models import Base
+from packages.db.snapshot_migration import allow_repeat_snapshots
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./repolens_dev.db")
 
@@ -28,17 +30,19 @@ AsyncSessionLocal = async_sessionmaker(
 async def init_db() -> None:
     """Initialize database tables and vector extensions if PostgreSQL."""
     async with engine.begin() as conn:
-        if "postgresql" in DATABASE_URL:
+        if conn.dialect.name == "sqlite":
+            # SQLite's legacy driver mode otherwise leaves initial DDL outside the transaction.
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if conn.dialect.name == "postgresql":
             try:
-                from sqlalchemy import text
-                await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
+                async with conn.begin_nested():
+                    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
             except Exception:
                 pass
         await conn.run_sync(Base.metadata.create_all)
 
         # Ensure SQLite has newly added columns if existing DB file was present
         if "sqlite" in DATABASE_URL:
-            from sqlalchemy import text
             for col_stmt in [
                 "ALTER TABLE repository_versions ADD COLUMN embedding_model VARCHAR(100);",
                 "ALTER TABLE repository_versions ADD COLUMN embedding_dimension INTEGER;",
@@ -53,6 +57,7 @@ async def init_db() -> None:
                     await conn.execute(text(col_stmt))
                 except Exception:
                     pass
+        await conn.run_sync(allow_repeat_snapshots)
 
 async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
     """Dependency for obtaining async DB sessions."""
