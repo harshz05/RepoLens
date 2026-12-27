@@ -20,20 +20,27 @@ The release review added checks for an unvisited caller past the depth limit, fi
 
 From `apps/web`, run `npx.cmd playwright test --config playwright.live.config.ts m5-impact.live.ts --reporter=list` with `PLAYWRIGHT_CHANNEL=chrome`, `NEXT_TELEMETRY_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and `REPOLENS_SMOKE_DB` set to a new temporary SQLite file. The harness starts Uvicorn at `127.0.0.1:8000` and the production Next.js app at `127.0.0.1:3100`. Gemini is disabled in this harness. See the [development guide](DEVELOPMENT.md#live-m5-change-impact-smoke).
 
-Both live tests passed again on the release candidate in 1.9 minutes. Each indexed the two selected commits, observed completed worker progress, compared the snapshots, checked cache reuse and the exact edges in the existing graph, and opened a citation at its indexed commit and line.
+Both live tests passed again on `c7ffd97` in 2.0 minutes. Each indexed the two selected commits, observed completed worker progress, compared the snapshots, checked cache reuse and the exact edges in the existing graph, and opened a citation at its indexed commit and line.
 
 The first live run indexed, compared, and opened impact chat for both commit pairs, then timed out on a test locator that expected only a starting line in citation labels. The locator now checks the rendered start and end lines before opening the citation.
 
 | Repository | Base → target | Changed files | Changed symbols | Consumer results | Cold / cached |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Flask | `05e9c6bd630ecf4ec0ec884b1fc7901663737bc7` → `49943b5a94413a530761350f04e896f76e8d620e` | 19 | 35 | 156 | 4,414 / 147 ms |
-| Ky | `58233f13203747698c99cc94a8b1b20a6c9925bf` → `1feef4d0774c3704a5bf1e36f3c9f4e10367b72a` | 58 | 311 | 35 | 7,662 / 85 ms |
+| Flask | `05e9c6bd630ecf4ec0ec884b1fc7901663737bc7` → `49943b5a94413a530761350f04e896f76e8d620e` | 19 | 35 | 156 | 4,535 / 130 ms |
+| Ky | `58233f13203747698c99cc94a8b1b20a6c9925bf` → `1feef4d0774c3704a5bf1e36f3c9f4e10367b72a` | 58 | 311 | 35 | 6,167 / 96 ms |
 
 Both reports flagged truncated detail during release verification. Flask's earlier run returned the same counts without the truncation flag. Timings are individual end-to-end comparison requests from one machine. Cold requests include shallow Git fetches and exclude prior ingestion. Cached requests reuse the stored report by repository, ordered snapshot pair, and algorithm version.
+
+## Hosted GitHub Actions
+
+[Run 52116446502](https://github.com/harshz05/RepoLens/actions/runs/52116446502) on `b973dc7` passed the frontend job. Backend pytest reported 115 passed and one failure. The failing historical rename case exposed an order-dependent Python module lookup: `uses_old_module.py` could shadow the exact module `old_module.py`.
+
+The resolver now prefers exact file and package paths and allows a source-root suffix only when it uniquely matches a complete module path. The regression explicitly supplies the lookalike before the real module and checks ambiguity. Existing snapshots need re-indexing to regenerate their graph edges.
+
+[Run 52117060972](https://github.com/harshz05/RepoLens/actions/runs/52117060972) passed both jobs on `c7ffd97`. The Ubuntu backend ran pytest against file-backed SQLite. The Ubuntu frontend completed a clean npm install, production build, TypeScript check, and Chromium browser regressions.
 
 ## Release gates and limits
 
 - **PostgreSQL migration remains deferred.** The M4 gate still requires a real PostgreSQL instance and fresh and legacy schema checks. The local M5 run uses SQLite. See [M4 release validation](M4_RELEASE_VALIDATION.md#open-release-gates).
-- **Hosted GitHub Actions** — [Run 52116446502](https://github.com/harshz05/RepoLens/actions/runs/52116446502) on `b973dc7` passed the frontend job. Backend pytest reported 115 passed and one failure. The failing historical rename case exposed an order-dependent Python module lookup: `uses_old_module.py` could shadow the exact module `old_module.py`. The resolver now prefers exact file and package paths and allows a source-root suffix only when it uniquely matches a complete module path. The regression explicitly supplies the lookalike before the real module and checks ambiguity. Existing snapshots need re-indexing to regenerate their graph edges.
 - **Live Gemini** — Model-result validation is tested with controlled responses. The live browser suite verifies the deterministic, source-linked fallback.
 - **Analysis coverage** — An uncached compare requires both Git objects from the remote. File classification uses bounded Git rename detection. Line, file, and graph budgets limit detail. Recorded consumers can omit unresolved and runtime dependencies, and each affected symbol retains one shortest path per snapshot. HTTP entrypoint detection is limited to recognized Python conventions. Export evidence for TypeScript requires a snapshot indexed with the updated extractor.
