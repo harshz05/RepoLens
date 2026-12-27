@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import {
   GitBranch,
+  GitCompareArrows,
   Terminal,
   Cpu,
   Layers,
@@ -31,6 +32,7 @@ import ChatAssistant from "@/components/ChatAssistant";
 import CodeSearch from "@/components/CodeSearch";
 import SecurityAuditDashboard from "@/components/SecurityAuditDashboard";
 import SourceExcerpt, { type SourceLocation } from "@/components/SourceExcerpt";
+import ImpactWorkspace from "@/components/ImpactWorkspace";
 
 interface SymbolData {
   id: string;
@@ -92,7 +94,8 @@ export default function CommandCenter() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<RepoDetail | null>(null);
   const [sourceLocation, setSourceLocation] = useState<SourceLocation | null>(null);
-  const [activeTab, setActiveTab] = useState<"graph" | "chat" | "search" | "inspector" | "audit">("graph");
+  const [activeTab, setActiveTab] = useState<"graph" | "chat" | "search" | "inspector" | "audit" | "impact">("graph");
+  const [impactOpened, setImpactOpened] = useState(false);
 
   // Ingestion form state
   const [githubUrl, setGithubUrl] = useState("https://github.com/pallets/flask");
@@ -155,7 +158,9 @@ export default function CommandCenter() {
       const res = await fetch(`${API_BASE}/api/v1/repositories/ingest`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ github_url: githubUrl, branch }),
+        body: JSON.stringify(/^[a-f0-9]{40}$/i.test(branch.trim())
+          ? { github_url: githubUrl, commit_sha: branch.trim() }
+          : { github_url: githubUrl, branch: branch.trim() }),
       });
 
       const data = await res.json();
@@ -232,7 +237,7 @@ export default function CommandCenter() {
             <div className="flex items-center space-x-2">
               <h1 className="font-mono text-base font-bold tracking-tight text-white">RepoLens</h1>
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-electric-indigo/10 text-electric-indigo border border-electric-indigo/20 font-mono font-bold">
-                M4 &bull; Security &amp; Code Quality Intelligence
+                Change Impact &bull; Security &amp; Code Quality
               </span>
             </div>
             <p className="text-xs text-gray-400">Enterprise Code Intelligence & Architectural Command Center</p>
@@ -292,6 +297,8 @@ export default function CommandCenter() {
                 value={branch}
                 onChange={(e) => setBranch(e.target.value)}
                 placeholder="main"
+                aria-label="Branch or full commit SHA"
+                title="Branch name or full Git commit SHA"
                 className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-obsidian-base border border-obsidian-border text-white placeholder-gray-500 text-sm focus:outline-none focus:border-electric-indigo transition font-mono"
               />
             </div>
@@ -494,7 +501,7 @@ export default function CommandCenter() {
           <div className="lg:col-span-3 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               {/* Tab Switcher */}
-              <div className="flex items-center space-x-1.5 bg-obsidian-surface p-1 rounded-xl border border-obsidian-border text-xs font-mono">
+              <div className="flex flex-wrap items-center gap-1.5 bg-obsidian-surface p-1 rounded-xl border border-obsidian-border text-xs font-mono">
                 <button
                   onClick={() => setActiveTab("graph")}
                   className={`px-3 py-1.5 rounded-lg flex items-center space-x-1.5 font-medium transition ${
@@ -505,6 +512,15 @@ export default function CommandCenter() {
                 >
                   <Network className="w-3.5 h-3.5" />
                   <span>Dependency Graph</span>
+                </button>
+                <button
+                  onClick={() => { setImpactOpened(true); setActiveTab("impact"); }}
+                  className={`px-3 py-1.5 rounded-lg flex items-center space-x-1.5 font-medium transition ${
+                    activeTab === "impact" ? "bg-electric-indigo text-white shadow-glow" : "text-gray-400 hover:text-white"
+                  }`}
+                >
+                  <GitCompareArrows className="w-3.5 h-3.5" />
+                  <span>Change Impact</span>
                 </button>
                 <button
                   onClick={() => setActiveTab("chat")}
@@ -564,7 +580,7 @@ export default function CommandCenter() {
                 <Network className="w-12 h-12 text-gray-600 mx-auto" />
                 <p className="text-sm text-gray-400">Select a repository from the left panel to inspect dependencies, search code, or query AI assistant.</p>
               </div>
-            ) : activeTab === "graph" ? (
+            ) : activeTab === "impact" ? null : activeTab === "graph" ? (
               /* TAB 1: React Flow Dependency Graph */
               <DependencyGraph
                 key={selectedRepo.id}
@@ -706,6 +722,13 @@ export default function CommandCenter() {
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+            {selectedRepo && impactOpened && (
+              <div hidden={activeTab !== "impact"}>
+                <ImpactWorkspace key={selectedRepo.id} repositoryId={selectedRepo.id}
+                  repositoryName={`${selectedRepo.owner}/${selectedRepo.name}`}
+                  onNavigateToSource={navigateToSource} />
               </div>
             )}
           </div>

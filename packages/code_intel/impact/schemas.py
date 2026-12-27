@@ -36,6 +36,8 @@ class SymbolRef(BaseModel):
 class Hunk(BaseModel):
     base: Location | None
     target: Location | None
+    base_indexed: bool = False
+    target_indexed: bool = False
 
 
 class SymbolChange(BaseModel):
@@ -55,6 +57,7 @@ class FileChange(BaseModel):
 
 
 class ImpactStep(BaseModel):
+    edge_id: str = ""
     kind: str
     caller: SymbolRef
     callee: SymbolRef
@@ -84,3 +87,22 @@ class ImpactReportSchema(BaseModel):
     notes: list[str]
     max_depth: int
     truncated: bool
+
+
+class ExplainImpactRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    symbol_id: str | None = Field(default=None, max_length=36)
+
+
+class ImpactCitation(Location):
+    evidence_id: str
+    kind: Literal["change", "dependency", "definition"]
+    title: str
+    snippet: str
+
+
+class ExplainImpactResponse(BaseModel):
+    message_id: str
+    response: str
+    citations: list[ImpactCitation]
+    generated_by: Literal["gemini", "evidence_summary"]

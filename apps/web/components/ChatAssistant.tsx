@@ -19,12 +19,15 @@ import {
 } from "lucide-react";
 
 interface Citation {
+  evidence_id?: string;
+  title?: string;
+  version_id?: string;
   file_path: string;
   start_line: number;
   end_line: number;
   symbol_name?: string;
   snippet: string;
-  confidence_score: number;
+  confidence_score?: number;
 }
 
 interface RetrievedChunk {
@@ -58,6 +61,7 @@ interface ChatAssistantProps {
   repositoryId: string;
   repositoryName: string;
   embeddingModel?: string;
+  impactContext?: { reportId: string; symbolId?: string; subject?: string };
   onSelectFile?: (location: SourceLocation) => void;
 }
 
@@ -67,13 +71,16 @@ export default function ChatAssistant({
   repositoryId,
   repositoryName,
   embeddingModel = "models/gemini-embedding-2",
+  impactContext,
   onSelectFile,
 }: ChatAssistantProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: "welcome",
       role: "assistant",
-      content: `Hello! I am RepoLens AI, grounded in **${repositoryName}** AST symbol tables, call graphs, and dense vector embeddings.\n\nAsk me about architecture, function workflows, data models, or cross-file dependencies. Every claim is strictly grounded with verified code citations.`,
+      content: impactContext
+        ? `Ask about the changes, dependencies, or review priority in this comparison${impactContext.subject ? ` for ${impactContext.subject}` : ""}.`
+        : `Hello! I am RepoLens AI, grounded in **${repositoryName}** AST symbol tables, call graphs, and dense vector embeddings.\n\nAsk me about architecture, function workflows, data models, or cross-file dependencies.`,
     },
   ]);
   const [inputQuery, setInputQuery] = useState("");
@@ -105,11 +112,14 @@ export default function ChatAssistant({
     if (!queryText) setInputQuery("");
     setIsLoading(true);
 
+    const endpoint = impactContext ? `impact/${impactContext.reportId}/explain` : "chat";
     const send = (id: string | null) =>
-      fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/chat`, {
+      fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message, session_id: id }),
+        body: JSON.stringify(impactContext
+          ? { message, symbol_id: impactContext.symbolId }
+          : { message, session_id: id }),
         signal: request.signal,
       });
 
@@ -129,7 +139,7 @@ export default function ChatAssistant({
       if (res.ok) {
         const data = await res.json();
         if (request.signal.aborted) return;
-        setSessionId(data.session_id);
+        setSessionId(data.session_id ?? null);
         const assistantMsg: ChatMessage = {
           id: data.message_id,
           role: "assistant",
@@ -168,7 +178,11 @@ export default function ChatAssistant({
     }
   };
 
-  const samplePrompts = [
+  const samplePrompts = impactContext ? [
+    "What could break if I change this function?",
+    "Which API routes depend on this module?",
+    "Why is this change considered risky?",
+  ] : [
     "Explain the core authentication and user login flow",
     "What are the main API route endpoints and handlers?",
     "Show the database models and their relationships",
@@ -187,11 +201,13 @@ export default function ChatAssistant({
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-semibold text-white">Grounded Codebase Assistant</h3>
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
-                RAG Active
+                {impactContext ? "Change impact" : "RAG Active"}
               </span>
             </div>
             <p className="text-xs text-slate-400 font-mono">
-              Model: {embeddingModel} &bull; 768-dim pgvector
+              {impactContext
+                ? impactContext.subject ?? "Indexed comparison evidence"
+                : `Model: ${embeddingModel} • 768-dim pgvector`}
             </p>
           </div>
         </div>
@@ -202,7 +218,8 @@ export default function ChatAssistant({
               {
                 id: "welcome",
                 role: "assistant",
-                content: `Chat session reset. Ready to answer questions grounded in **${repositoryName}**.`,
+              content: impactContext ? "Chat reset for this comparison."
+                : `Chat session reset. Ready to answer questions grounded in **${repositoryName}**.`,
               },
             ]);
           }}
@@ -247,23 +264,25 @@ export default function ChatAssistant({
                     Source citations
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {msg.citations.map((cit, idx) => (
-                      <button
-                        key={idx}
-                        disabled={!msg.versionId || !onSelectFile}
-                        onClick={() => msg.versionId && onSelectFile?.({
-                          versionId: msg.versionId, filePath: cit.file_path,
+                    {msg.citations.map((cit, idx) => {
+                      const versionId = cit.version_id ?? msg.versionId;
+                      return <button
+                        key={cit.evidence_id ?? idx}
+                        title={cit.title}
+                        disabled={!versionId || !onSelectFile}
+                        onClick={() => versionId && onSelectFile?.({
+                          versionId, filePath: cit.file_path,
                           startLine: cit.start_line, endLine: cit.end_line,
                         })}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 hover:text-white border border-indigo-500/20 text-xs font-mono transition"
                       >
                         <span>
-                          {cit.file_path}:{cit.start_line}
+                          {cit.evidence_id && `[${cit.evidence_id}] `}{cit.file_path}:{cit.start_line}
                           {cit.end_line > cit.start_line ? `-${cit.end_line}` : ""}
                         </span>
                         <ExternalLink className="w-3 h-3 opacity-60" />
-                      </button>
-                    ))}
+                      </button>;
+                    })}
                   </div>
                 </div>
               )}
@@ -355,7 +374,7 @@ export default function ChatAssistant({
             </div>
             <div className="flex items-center gap-2">
               <span className="inline-block w-2 h-2 rounded-full bg-indigo-500 animate-ping" />
-              <span>Executing Hybrid RAG & Graph Context Expansion...</span>
+              <span>{impactContext ? "Checking indexed impact evidence..." : "Executing Hybrid RAG & Graph Context Expansion..."}</span>
             </div>
           </div>
         )}

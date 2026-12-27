@@ -26,6 +26,7 @@ Open [the workspace](http://localhost:3000), enter a GitHub or GitLab HTTPS URL 
 - Open a graph node or search result to inspect its indexed commit and exact source range.
 - Run an audit to review detector evidence, optional static entrypoint paths, and measured scan coverage. Health scores are withheld when coverage is incomplete.
 - Ask a codebase question and follow a citation into its producing snapshot. A Gemini key enables hosted embedding and chat requests. Without it, the local provider uses deterministic token vectors and template answers. Gemini audit advice is a separate opt-in.
+- Index two full commit SHAs for the same repository, then open **Change Impact**. Compare the snapshots, inspect direct and transitive consumers, and open the exact source behind a path or an impact chat citation.
 
 Tree-sitter symbol extraction supports Python, TypeScript, TSX, and JavaScript. Static graph resolution covers common local call and import patterns. Dynamic dispatch, package aliases, and data-flow analysis remain limited or unsupported. The workers and progress broker run in the local API process.
 

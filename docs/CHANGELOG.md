@@ -6,6 +6,9 @@ One entry per shipped commit/sprint, newest first.
 
 - Index a full Git commit SHA and compare two completed snapshots. Report file status, rename similarity, real changed ranges, and symbol changes backed by matching indexed source.
 - Trace direct and transitive consumers separately in both snapshots, preserve precise call-site evidence, and flag cases where only module-level evidence or bounded traversal is available.
+- Add a Change Impact workspace with changed-file filters, a path view in the existing graph, and source navigation to the snapshot and line cited.
+- Explain selected comparisons in chat with validated change and dependency citations and an offline evidence summary.
+- Verify the production workflow against two pinned Flask commits and two pinned Ky commits. See [M5 release validation](M5_RELEASE_VALIDATION.md).
 
 ## M4 — Release validation
 

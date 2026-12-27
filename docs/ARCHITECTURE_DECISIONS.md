@@ -612,6 +612,20 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Reconsider when** — Measured graph coverage warrants typed resolution or reviewers need multiple competing paths per candidate.
 - **Interview explanation** — “A reverse breadth-first walk finds the nearest recorded consumers. I traverse both snapshots separately, label file-level evidence explicitly, and expose the call sites behind each priority.”
 
+### ADR-035: Ground Impact Chat in Saved Report Evidence
+
+- **Status** — Implemented in M5.
+- **Context and problem** — General chat can retrieve indexed code relevant to a question. An impact question can also refer to an old or deleted definition, a particular comparison, and the exact graph path behind a priority score.
+- **Chosen solution** — Give impact chat a report-scoped endpoint. Derive the evidence server-side from selected paths and Git edits, verify each excerpt against its completed snapshot, and validate the model's evidence IDs. Use a deterministic summary when the model is unavailable or the answer fails citation checks.
+- **Why this approach was selected** — The saved report already captures change provenance and dependency paths on both sides. Its evidence can be reproduced in the source viewer without sending the entire report to the model.
+- **Alternatives considered** — Use general chat's retrieval across code chunks or use only a deterministic summary. General retrieval may omit the exact historical path. A summary alone limits the ability to explain a question in context.
+- **Implementation details** — `packages/code_intel/impact/explanation.py` ranks paths, loads their source, separates untrusted text from model instructions, and maps valid IDs to citation objects. `apps/api/app/api/v1/impact.py` scopes access to the repository and report. `apps/web/components/ImpactWorkspace.tsx` and `ChatAssistant.tsx` pass report context and open cited locations.
+- **Trade-offs and limitations** — The answer represents a bounded evidence set. Valid citations provide verifiable coordinates, while sentence-level entailment still requires reviewer judgment. Impact conversations are transient in the browser.
+- **Scalability implications** — The evidence set is limited to one selected path or up to three ranked paths plus a small number of matching Git ranges, with short excerpts loaded in one query.
+- **Consequences** — Offline and provider-assisted answers share the same source-navigation contract and can link to old and new snapshots.
+- **Reconsider when** — Reviews routinely need multiple explicit paths per question, durable discussion history, or stronger checks that each claim follows from its citations.
+- **Interview explanation** — “The model explains evidence selected from an existing report. The server verifies each location before calling the provider and resolves the returned IDs back to the exact snapshot and source lines. If that check fails, the UI receives a summary built directly from the report.”
+
 ---
 
 ## Milestone 2 Technical Debt / Known Limitations

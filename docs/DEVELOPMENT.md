@@ -81,10 +81,14 @@ npm run build
 $smokeDatabase = Join-Path ([System.IO.Path]::GetTempPath()) ("repolens-m4-" + [guid]::NewGuid().ToString("N") + ".db")
 $env:REPOLENS_SMOKE_DB = "sqlite+aiosqlite:///" + $smokeDatabase.Replace('\', '/')
 $env:PLAYWRIGHT_CHANNEL = "chrome"
-npx playwright test --config playwright.live.config.ts --reporter=list
+npx playwright test --config playwright.live.config.ts m4-release.live.ts --reporter=list
 ```
 
 Leave `PLAYWRIGHT_CHANNEL` unset to use the Playwright-installed Chromium. GitHub network access is required for shallow clones. Results and failure traces are written under `apps/web/.next/playwright-live`.
+
+### Live M5 change-impact smoke
+
+Use the same setup with a fresh temporary database. Run `npx playwright test --config playwright.live.config.ts m5-impact.live.ts --reporter=list` to ingest two pinned commits each from Flask and Ky, compare both pairs, render their recorded impact paths, and open an exact source citation from impact chat. The test records cold comparison and cached response timings. Remove only the temporary database created for the run after Playwright has stopped both servers.
 
 ## 6. Configuration Notes
 

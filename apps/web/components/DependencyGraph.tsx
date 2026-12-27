@@ -147,11 +147,17 @@ const nodeTypes = {
 
 interface DependencyGraphProps {
   repositoryId: string;
+  versionId?: string;
+  symbolIds?: string[];
+  edgeIds?: string[];
   onNavigateToSource?: (location: SourceLocation) => void;
 }
 
 export default function DependencyGraph({
   repositoryId,
+  versionId,
+  symbolIds,
+  edgeIds,
   onNavigateToSource,
 }: DependencyGraphProps) {
   const [graphData, setGraphData] = useState<{
@@ -186,24 +192,33 @@ export default function DependencyGraph({
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+  const graphParams = new URLSearchParams();
+  if (versionId) graphParams.set("version_id", versionId);
+  symbolIds?.forEach((id) => graphParams.append("symbols", id));
+  const graphQuery = graphParams.size ? `?${graphParams}` : "";
+  const edgeKey = edgeIds?.join(",");
 
   // Fetch Graph Data
   const fetchGraph = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/graph`);
+      const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/graph${graphQuery}`);
       if (!res.ok) {
         throw new Error("Failed to fetch repository dependency graph");
       }
       const data = await res.json();
+      if (edgeKey !== undefined) {
+        const selected = new Set(edgeKey.split(","));
+        data.edges = data.edges.filter((edge: { id: string }) => selected.has(edge.id));
+      }
       setGraphData(data);
     } catch (err: any) {
       setError(err.message || "Failed to load dependency graph");
     } finally {
       setIsLoading(false);
     }
-  }, [API_BASE, repositoryId]);
+  }, [API_BASE, edgeKey, graphQuery, repositoryId]);
 
   useEffect(() => {
     if (repositoryId) {

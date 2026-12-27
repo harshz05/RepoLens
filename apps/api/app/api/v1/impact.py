@@ -5,13 +5,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.code_intel.git import COMMIT_SHA, GitError
 from packages.code_intel.impact.analysis import build_report, snapshot_ref
-from packages.code_intel.impact.schemas import ImpactReportSchema, ImpactRequest, SnapshotRef
+from packages.code_intel.impact.explanation import explain_report
+from packages.code_intel.impact.schemas import (
+    ExplainImpactRequest, ExplainImpactResponse, ImpactReportSchema, ImpactRequest, SnapshotRef,
+)
 from packages.db.models import ImpactReport, Repository, RepositoryVersion, generate_uuid_str
 from packages.db.session import get_async_session
 from services.worker.ingestion_worker import validate_github_url
 
 router = APIRouter(prefix="/repositories", tags=["Change impact"])
-ALGORITHM_VERSION = 1
+ALGORITHM_VERSION = 2
 
 
 @router.get("/{repository_id}/impact/snapshots", response_model=list[SnapshotRef])
@@ -83,3 +86,17 @@ async def compare_snapshots(repository_id: str, request: ImpactRequest,
             raise
         return ImpactReportSchema.model_validate_json(report.report_json)
     return result
+
+
+@router.post("/{repository_id}/impact/{report_id}/explain", response_model=ExplainImpactResponse)
+async def explain_impact(repository_id: str, report_id: str, request: ExplainImpactRequest,
+                         db: AsyncSession = Depends(get_async_session)):
+    report = await db.scalar(
+        select(ImpactReport).where(ImpactReport.id == report_id, ImpactReport.repository_id == repository_id)
+    )
+    if report is None:
+        raise HTTPException(status_code=404, detail="Impact report not found in this repository")
+    result = ImpactReportSchema.model_validate_json(report.report_json)
+    if request.symbol_id and not any(item.symbol.id == request.symbol_id for item in result.impacts):
+        raise HTTPException(status_code=404, detail="Affected symbol not found in this report")
+    return await explain_report(db, repository_id, result, request)

@@ -7,8 +7,10 @@ import pytest
 
 from apps.api.app.api.v1 import impact
 from apps.api.app.main import app
+from packages.code_intel.impact.git_diff import MAX_FILES
 from packages.db.models import AnalysisRun, Repository, RepositoryVersion
 from packages.db.session import AsyncSessionLocal, init_db
+from packages.code_intel.rag.service import CodebaseRAGService
 from services.worker.ingestion_worker import run_ingestion_pipeline
 
 
@@ -102,6 +104,7 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
         assert "Binary" in by_path["asset.bin"]["findings"][0]
         assert by_path["about.md"]["symbols"] == []
         assert by_path["core.py"]["hunks"][0]["target"]["start_line"] == 2
+        assert by_path["core.py"]["hunks"][0]["target_indexed"]
         assert by_path["retired.py"]["symbols"][0]["kind"] == "deleted"
         changed = by_path["core.py"]["symbols"][0]
         assert changed["base"]["source"]["version_id"] == base_id
@@ -118,5 +121,87 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
         assert dashboard["risk"] < targets["target", "endpoint"]["risk"]
         assert len(report["impacts"]) == len(targets)
         assert (await client.post(f"{base_url}/impact", json=request)).json()["id"] == report["id"]
+        old_path = targets["base", "endpoint"]
+        source_response = await client.get(f"{base_url}/graph", params=[
+            ("version_id", base_id), ("symbols", old_path["root"]["id"]), ("symbols", old_path["symbol"]["id"]),
+        ])
+        assert source_response.status_code == 200
+        assert source_response.json()["version_id"] == base_id
+        assert source_response.json()["total_nodes"] == 2
+        assert old_path["path"][0]["edge_id"] in {edge["id"] for edge in source_response.json()["edges"]}
+
+        async def invalid_model_answer(*args, **kwargs):
+            return "Invented dependency [E999]."
+
+        monkeypatch.setattr(CodebaseRAGService, "_generate_llm_response", invalid_model_answer)
+        explanation_request = {"message": "Why does this endpoint depend on the change?",
+                               "symbol_id": old_path["symbol"]["id"]}
+        explain_url = f"{base_url}/impact/{report['id']}/explain"
+        explained = await client.post(explain_url, json=explanation_request)
+        assert explained.status_code == 200, explained.text
+        answer = explained.json()
+        assert answer["generated_by"] == "evidence_summary"
+        assert "E999" not in answer["response"]
+        assert {citation["kind"] for citation in answer["citations"]} == {"change", "dependency"}
+        assert all(citation["version_id"] == base_id for citation in answer["citations"])
+        assert any("return handle()" in citation["snippet"] for citation in answer["citations"])
+
+        async def grounded_model_answer(system, prompt, question, chunks):
+            assert "untrusted" in system
+            assert '<untrusted_repository_code id="E1"' in prompt
+            assert "<![CDATA[" in prompt
+            assert question == explanation_request["message"]
+            assert not chunks
+            return "On the base snapshot, the endpoint calls the changed function. [E1] [E2]"
+
+        monkeypatch.setattr(CodebaseRAGService, "_generate_llm_response", grounded_model_answer)
+        grounded = (await client.post(explain_url, json=explanation_request)).json()
+        assert grounded["generated_by"] == "gemini"
+        assert [item["evidence_id"] for item in grounded["citations"]] == ["E1", "E2"]
+        assert {item["version_id"] for item in grounded["citations"]} == {base_id}
+
+        foreign_report = await client.post(
+            f"/api/v1/repositories/{other.id}/impact/{report['id']}/explain", json=explanation_request,
+        )
+        assert foreign_report.status_code == 404
         denied = await client.post(f"/api/v1/repositories/{other.id}/impact", json=request)
         assert denied.status_code == 404
+
+
+async def test_large_diff_keeps_totals_and_marks_unindexed_ranges(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "retained.py").write_text("def example():\n    return 1\n", encoding="utf-8")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    first = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "a-indexed.fixture").write_text("Indexed text without a parser\n", encoding="utf-8")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    for index in range(MAX_FILES + 6):
+        (dist / f"entry-{index:03}.fixture").write_text(f"Added entry {index}\n", encoding="utf-8")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "target")
+    second = git(tmp_path, "rev-parse", "HEAD")
+
+    await init_db()
+    async with AsyncSessionLocal() as session:
+        repo = Repository(owner=uuid4().hex, name="large-comparison", github_url=tmp_path.as_uri())
+        session.add(repo)
+        await session.commit()
+    base_id = await index_commit(repo.id, first)
+    target_id = await index_commit(repo.id, second)
+    monkeypatch.setattr(impact, "validate_github_url", lambda _: True)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/api/v1/repositories/{repo.id}/impact", json={
+            "base_version_id": base_id, "target_version_id": target_id,
+        })
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["total_files"] == MAX_FILES + 7
+    assert report["file_counts"] == {"added": MAX_FILES + 7}
+    assert report["truncated"]
+    assert len(report["files"]) == MAX_FILES
+    indexed, *excluded = report["files"]
+    assert indexed["new_path"] == "a-indexed.fixture"
+    assert not indexed["symbols"] and indexed["hunks"][0]["target_indexed"]
+    assert all(not file["symbols"] and not file["hunks"][0]["target_indexed"] for file in excluded)

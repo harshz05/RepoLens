@@ -405,6 +405,8 @@ async def get_repository_graph(
     id: str,
     file_path: Optional[str] = Query(None, description="Filter graph nodes/edges to specific file"),
     kind: Optional[str] = Query(None, description="Filter symbols by kind (e.g. function, class, api_endpoint)"),
+    version_id: str | None = Query(None, max_length=36),
+    symbols: list[str] | None = Query(None, max_length=12, description="Restrict the graph to these symbol IDs"),
     db: AsyncSession = Depends(get_async_session),
 ):
     """
@@ -417,7 +419,15 @@ async def get_repository_graph(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
 
-    latest_ver = await latest_completed_snapshot(db, repo.id)
+    if version_id:
+        latest_ver = await db.scalar(select(RepositoryVersion).where(
+            RepositoryVersion.id == version_id, RepositoryVersion.repository_id == id,
+            RepositoryVersion.status == "COMPLETED",
+        ))
+        if latest_ver is None:
+            raise HTTPException(status_code=404, detail="Completed graph snapshot not found in this repository")
+    else:
+        latest_ver = await latest_completed_snapshot(db, repo.id)
 
     if not latest_ver:
         return RepositoryGraphResponse(
@@ -433,6 +443,8 @@ async def get_repository_graph(
 
     # Fetch files
     files_stmt = select(File).where(File.repository_version_id == latest_ver.id)
+    if symbols:
+        files_stmt = files_stmt.where(File.id.in_(select(Symbol.file_id).where(Symbol.id.in_(symbols))))
     if file_path:
         files_stmt = files_stmt.where(File.path == file_path)
     files_res = await db.execute(files_stmt)
@@ -458,6 +470,8 @@ async def get_repository_graph(
 
     # Fetch symbols
     sym_stmt = select(Symbol).where(Symbol.file_id.in_(file_ids))
+    if symbols:
+        sym_stmt = sym_stmt.where(Symbol.id.in_(symbols))
     if kind:
         sym_stmt = sym_stmt.where(Symbol.kind == kind)
     sym_res = await db.execute(sym_stmt)
@@ -483,10 +497,9 @@ async def get_repository_graph(
 
     # Fetch dependencies
     dep_stmt = select(Dependency).where(
-        or_(
-            Dependency.caller_symbol_id.in_(symbol_ids),
-            Dependency.callee_symbol_id.in_(symbol_ids),
-        )
+        Dependency.caller_symbol_id.in_(symbol_ids),
+        Dependency.callee_symbol_id.in_(symbol_ids),
+        Dependency.file_id.in_(file_ids),
     )
     dep_res = await db.execute(dep_stmt)
     deps = dep_res.scalars().all()

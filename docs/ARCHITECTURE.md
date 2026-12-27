@@ -671,6 +671,10 @@ Change impact compares two completed snapshots from one repository. Git tree met
 
 Reverse breadth-first traversal follows recorded callers separately in the base and target snapshots. Each impact carries a shortest recorded path with source coordinates, a direct or transitive distance, and a heuristic review priority. See [ADR-033](ARCHITECTURE_DECISIONS.md#adr-033-compare-git-trees-and-bind-evidence-to-indexed-snapshots) and [ADR-034](ARCHITECTURE_DECISIONS.md#adr-034-traverse-recorded-consumers-and-rank-review-priority).
 
+The Change Impact workspace filters report data and renders selected paths through the existing dependency graph with the version and the path's node and edge IDs. Matched changed ranges, affected definitions, and call sites open the indexed source window at the evidence's physical line number. Ranges from excluded or unmatched files are labeled as Git-only.
+
+Impact chat reads the same saved report. It selects recorded paths and edits, validates source ranges within completed snapshots, and issues short evidence IDs. Gemini receives only those excerpts and the report facts in marked untrusted blocks. The server checks returned IDs and citation coverage. A deterministic summary is available without Gemini. Citation checks establish what evidence can be opened and do not independently prove each sentence. See [ADR-035](ARCHITECTURE_DECISIONS.md#adr-035-ground-impact-chat-in-saved-report-evidence).
+
 ```mermaid
 flowchart LR
     A["Base and target snapshots"] --> B["Git tree changes and text ranges"]
@@ -678,6 +682,8 @@ flowchart LR
     C --> D["Walk callers in each snapshot"]
     D --> E["Attach call sites and review priority"]
     E --> F["Store comparison report"]
+    F --> G["Review paths in graph and indexed source"]
+    F --> H["Validate evidence for impact chat"]
 ```
 
 ---
@@ -869,10 +875,10 @@ gantt
   - Deterministic SAST rules engine (secrets, SQL injection, unsafe eval).
   - Cyclomatic complexity & coupling calculators.
   - Security & Quality reporting dashboards.
-- **Milestone 5: Change Impact Engine & Final Polish**
-  - Ripple effect impact scoring & visualization.
-  - SSE real-time updates for all actions.
-  - Full UI polish, dark IDE aesthetic, glassmorphism, and performance optimization.
+- **Milestone 5: Git-aware Change Impact Intelligence**
+  - Compare two indexed commits and map Git ranges to verified definitions where supported.
+  - Follow bounded, snapshot-specific consumer paths and explain heuristic review priority.
+  - Review path graphs, exact source links, and report-grounded chat in the Change Impact workspace.
 
 ---
 

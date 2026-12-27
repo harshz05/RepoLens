@@ -152,24 +152,29 @@ def _git_lines(change: GitChange, blobs: dict[str, bytes], omitted: dict[str, st
     return (result[0], result[1]), None
 
 
-def _reliable(path: str | None, lines: list[str], indexed: dict, findings: list[str], side: str) -> bool:
+def _verify_source(
+    path: str | None, lines: list[str], indexed: dict, findings: list[str], side: str,
+) -> tuple[bool, bool]:
+    """Return whether indexed source matches and whether symbols can be mapped."""
     if path is None:
-        return True
-    if parser_registry.get_parser_for_path(path) is None:
-        findings.append(f"{side}: no symbol parser for this file")
-        return False
+        return False, True
     row = indexed.get(path)
+    parsed_language = parser_registry.get_parser_for_path(path) is not None
+    if not parsed_language:
+        findings.append(f"{side}: no symbol parser for this file")
     if row is None or row[1] is None:
         findings.append(f"{side}: no stored source in this snapshot")
-        return False
+        return False, False
     if "\ufffd" in path or physical_lines(row[1]) != lines:
         findings.append(f"{side}: indexed source does not match the Git blob")
-        return False
+        return False, False
+    if not parsed_language:
+        return True, False
     context = parser_registry.parse_file(row[1].encode("utf-8"), path)
     if context is None or context.has_syntax_errors:
         findings.append(f"{side}: syntax errors prevent reliable symbol mapping")
-        return False
-    return True
+        return True, False
+    return True, True
 
 
 def _assess(symbol: SymbolRef, depth: int, basis: str) -> tuple[int, list[str]]:
@@ -258,7 +263,8 @@ async def _walk(
 
 def _step(edge: Dependency, caller: Symbol, origin: File, callee: Symbol, destination: File) -> ImpactStep:
     return ImpactStep(
-        kind=edge.dependency_type, caller=symbol_ref(caller, origin), callee=symbol_ref(callee, destination),
+        edge_id=f"edge-{edge.id}", kind=edge.dependency_type,
+        caller=symbol_ref(caller, origin), callee=symbol_ref(callee, destination),
         call_site=Location(version_id=origin.repository_version_id, file_path=origin.path,
                            start_line=edge.line_number, end_line=edge.line_number),
     )
@@ -305,13 +311,14 @@ async def build_report(session: AsyncSession, report_id: str, remote: str,
         if len(ranges) > MAX_HUNKS:
             row.findings.append("Some source ranges exceeded the per-file display budget")
             truncated = True
+        old_indexed, old_ok = _verify_source(change.old_path, old_lines, old_files, row.findings, "Base")
+        new_indexed, new_ok = _verify_source(change.new_path, new_lines, new_files, row.findings, "Target")
         row.hunks = [
             Hunk(base=_hunk_location(base.id, change.old_path, a, b),
-                 target=_hunk_location(target.id, change.new_path, c, d))
+                 target=_hunk_location(target.id, change.new_path, c, d),
+                 base_indexed=old_indexed and a != b, target_indexed=new_indexed and c != d)
             for a, b, c, d in ranges[:MAX_HUNKS]
         ]
-        old_ok = _reliable(change.old_path, old_lines, old_files, row.findings, "Base")
-        new_ok = _reliable(change.new_path, new_lines, new_files, row.findings, "Target")
         old_items = old_symbols.get(change.old_path, []) if old_ok else []
         new_items = new_symbols.get(change.new_path, []) if new_ok else []
         symbols, old_touched, new_touched, ambiguous = _match_symbols(
@@ -330,9 +337,9 @@ async def build_report(session: AsyncSession, report_id: str, remote: str,
                 old_roots[symbol.base.id] = (symbol.base, old_touched.get(symbol.base.id))
             if symbol.target is not None:
                 new_roots[symbol.target.id] = (symbol.target, new_touched.get(symbol.target.id))
-        if ranges and not any(symbol.base for symbol in row.symbols) and change.old_path in old_files:
+        if ranges and old_indexed and not any(symbol.base for symbol in row.symbols):
             old_modules.add(old_files[change.old_path][0].id)
-        if ranges and not any(symbol.target for symbol in row.symbols) and change.new_path in new_files:
+        if ranges and new_indexed and not any(symbol.target for symbol in row.symbols):
             new_modules.add(new_files[change.new_path][0].id)
 
     older, old_truncated = await _walk(session, base.id, "base", old_roots, old_modules)
