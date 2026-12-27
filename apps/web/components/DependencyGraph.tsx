@@ -11,6 +11,8 @@ import {
   Position,
   useNodesState,
   useEdgesState,
+  useNodesInitialized,
+  useReactFlow,
   MarkerType,
   Node,
   Edge,
@@ -47,6 +49,21 @@ type GraphNodeData = {
 
 type SymbolNodeType = Node<GraphNodeData, "symbolNode">;
 type RelatedSymbol = { id: string; name: string; kind: string };
+
+function FitFilteredGraph({ nodeIds }: { nodeIds: string }) {
+  const initialized = useNodesInitialized();
+  const { fitView } = useReactFlow<SymbolNodeType>();
+
+  useEffect(() => {
+    if (!initialized) return;
+    const frame = requestAnimationFrame(() => {
+      void fitView({ padding: 0.15 });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [fitView, initialized, nodeIds]);
+
+  return null;
+}
 
 // Custom Themed Symbol Node
 const SymbolNode = ({ data, selected }: NodeProps<SymbolNodeType>) => {
@@ -240,6 +257,7 @@ export default function DependencyGraph({
     });
 
     const flowNodes: SymbolNodeType[] = [];
+    const rowsPerColumn = Math.max(1, Math.ceil(Math.sqrt(filteredRawNodes.length * 2)));
     let fileCol = 0;
 
     fileGroups.forEach((syms) => {
@@ -248,13 +266,13 @@ export default function DependencyGraph({
           id: sym.id,
           type: "symbolNode",
           position: {
-            x: fileCol * 360 + 50,
-            y: rowIdx * 160 + 50,
+            x: (fileCol + Math.floor(rowIdx / rowsPerColumn)) * 360 + 50,
+            y: (rowIdx % rowsPerColumn) * 160 + 50,
           },
           data: sym,
         });
       });
-      fileCol++;
+      fileCol += Math.ceil(syms.length / rowsPerColumn);
     });
 
     // Edges
@@ -421,9 +439,10 @@ export default function DependencyGraph({
               nodeTypes={nodeTypes}
               onNodeClick={handleNodeClick}
               fitView
-              minZoom={0.2}
+              minZoom={0.05}
               maxZoom={1.8}
             >
+              <FitFilteredGraph nodeIds={nodes.map((node) => node.id).join(",")} />
               <Background color="#1F2937" gap={20} size={1} />
               <Controls />
               <MiniMap

@@ -25,13 +25,17 @@ test("graph renders API source locations and filters by repository path", async 
     json: {
       repository_id: "graph-repo",
       version_id: "snapshot",
-      total_nodes: 2,
+      total_nodes: 42,
       total_edges: 1,
-      files_count: 2,
-      languages: { typescript: 2 },
+      files_count: 42,
+      languages: { typescript: 42 },
       nodes: [
         { id: "entry", label: "init", fqn: "src/entry.ts::init", kind: "function", file_path: "src/entry.ts", line_range: [5, 9] },
         { id: "worker", label: "run", fqn: "src/worker.ts::run", kind: "function", file_path: "src/worker.ts", line_range: [12, 18] },
+        ...Array.from({ length: 40 }, (_, index) => ({
+          id: `other-${index}`, label: "other", fqn: `src/other-${index}.ts::other`,
+          kind: "function", file_path: `src/other-${index}.ts`, line_range: [1, 2],
+        })),
       ],
       edges: [
         { id: "edge", source: "entry", target: "worker", type: "call", label: "call", file_path: "src/entry.ts", line_number: 7 },
@@ -57,7 +61,7 @@ test("graph renders API source locations and filters by repository path", async 
   page.on("pageerror", (error) => browserErrors.push(error.message));
   await page.goto("/");
 
-  await expect(page.getByText("2 Nodes")).toBeVisible();
+  await expect(page.getByText("42 Nodes")).toBeVisible();
   await expect(page.getByText("1 Edges")).toBeVisible();
   await expect(page.getByText("L12", { exact: true })).toBeVisible();
   await expect(page.locator(".react-flow__node").getByText("src/worker.ts", { exact: true })).toBeVisible();
@@ -72,6 +76,8 @@ test("graph renders API source locations and filters by repository path", async 
   await page.getByPlaceholder("Search symbols or files...").fill("worker.ts");
   await expect(page.getByText("1 Nodes")).toBeVisible();
   await expect(page.getByText("L12", { exact: true })).toBeVisible();
+  await page.locator(".react-flow").scrollIntoViewIfNeeded();
+  await expect(page.locator('.react-flow__node[data-id="worker"]')).toBeInViewport();
   expect(browserErrors).toEqual([]);
   await page.locator(".react-flow__node").getByText("run", { exact: true }).click();
   await page.getByRole("button", { name: "Open indexed source" }).click();

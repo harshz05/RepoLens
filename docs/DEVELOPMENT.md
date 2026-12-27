@@ -71,6 +71,21 @@ npm run test:e2e
 
 Set `PLAYWRIGHT_CHANNEL=chrome` in your shell to use an installed Chrome browser.
 
+### Live M4 release smoke
+
+The live suite starts FastAPI and the production Next.js server, clones public Flask and Ky repositories, and runs the workflow in Chromium. It uses local embeddings and does not call Gemini. Have ports 8000 and 3100 available, and use a fresh database path for each run. Run these PowerShell commands from `apps/web`.
+
+```powershell
+$env:NEXT_PUBLIC_API_URL = "http://localhost:8000"
+npm run build
+$smokeDatabase = Join-Path ([System.IO.Path]::GetTempPath()) ("repolens-m4-" + [guid]::NewGuid().ToString("N") + ".db")
+$env:REPOLENS_SMOKE_DB = "sqlite+aiosqlite:///" + $smokeDatabase.Replace('\', '/')
+$env:PLAYWRIGHT_CHANNEL = "chrome"
+npx playwright test --config playwright.live.config.ts --reporter=list
+```
+
+Leave `PLAYWRIGHT_CHANNEL` unset to use the Playwright-installed Chromium. GitHub network access is required for shallow clones. Results and failure traces are written under `apps/web/.next/playwright-live`.
+
 ## 6. Configuration Notes
 
 - `CORS_ORIGINS` — comma-separated list of allowed frontend origins (default `http://localhost:3000,http://127.0.0.1:3000`). Add your deployed frontend URL here.

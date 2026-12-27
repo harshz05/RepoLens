@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Release validation
+
+- Refit the dependency graph after filtering and wrap dense file groups into columns so source links remain clickable.
+- Add a repeatable live-browser smoke suite for public Python and TypeScript repositories and record local results and infrastructure gaps in [M4 release validation](M4_RELEASE_VALIDATION.md).
+
 ## M4 — Audit coverage and review
 
 - Report source coverage, syntax errors, and rule failures. Preserve findings from incomplete scans and withhold health scores.

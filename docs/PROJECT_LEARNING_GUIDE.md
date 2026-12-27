@@ -61,6 +61,11 @@ Follow the source links while studying each flow. The architecture document incl
 - **Flow and data** — Graph, search, chat, and audit views pass the snapshot ID and exact path and range to the inspector. A repository-scoped API reads a bounded source excerpt from `file_contents`. The inspector shows the producing commit and highlights the requested lines. [Source viewer](../apps/web/components/SourceExcerpt.tsx) · [API](../apps/api/app/api/v1/repositories.py) · [ADR-031](ARCHITECTURE_DECISIONS.md#adr-031-pin-source-navigation-to-the-producing-snapshot)
 - **Interview question** — Why open stored source? An audit is about a specific indexed revision. Reading a moving branch or a formatted retrieval chunk would make the evidence harder to reproduce.
 
+### Live release validation
+
+- **Flow and data** — Chrome runs the production Next.js UI against Uvicorn, using public Git clones and disposable SQLite. The smoke suite checks persisted progress, cross-file edges, graph and audit source links, and retry after a missing branch. [Live smoke suite](../apps/web/tests/m4-release.live.ts) · [Run record](M4_RELEASE_VALIDATION.md)
+- **Interview question** — What did a representative repository reveal that the small graph fixture missed? Flask's full graph had more than 1,600 nodes. Filtering moved the selected file's nodes while the viewport still covered the old layout. Waiting for measured nodes before fitting the filtered graph restores clickability, and wrapping dense file groups keeps the filtered view usable. [Graph view](../apps/web/components/DependencyGraph.tsx)
+
 ## M5 · Change impact analysis
 
 Change impact is planned. The current building blocks are source ranges, version records, inbound dependency edges, and the audit's bounded graph traversal. The [architecture design](ARCHITECTURE.md#11-change-impact-analysis-engine) describes the intended flow. Implementation details and interview questions belong here once the feature is delivered.
