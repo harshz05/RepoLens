@@ -46,6 +46,10 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-031: Pin Source Navigation to the Producing Snapshot](#adr-031-pin-source-navigation-to-the-producing-snapshot)
 - [ADR-032: Report Audit Coverage and Evidence Provenance](#adr-032-report-audit-coverage-and-evidence-provenance)
 
+### Milestone 5: Git-aware change impact
+- [ADR-033: Compare Git Trees and Bind Evidence to Indexed Snapshots](#adr-033-compare-git-trees-and-bind-evidence-to-indexed-snapshots)
+- [ADR-034: Traverse Recorded Consumers and Rank Review Priority](#adr-034-traverse-recorded-consumers-and-rank-review-priority)
+
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
 - [Milestone 3 Technical Debt / Known Limitations](#milestone-3-technical-debt--known-limitations)
@@ -579,6 +583,34 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — Incomplete runs remain reviewable, older runs without recorded coverage are identified, and optional guidance has independent provenance.
 - **When we should reconsider** — Revisit keyset pagination when measured high-offset queries warrant it. Change scoring only after coverage and rule-quality benchmarks support comparisons across repositories.
 - **Interview explanation** — “The audit records coverage alongside each run and keeps detector, graph, and model evidence distinguishable. A partial scan still gives developers findings they can inspect, while the UI withholds a score that would imply broader coverage.”
+
+---
+
+## Milestone 5 Decisions
+
+### ADR-033: Compare Git Trees and Bind Evidence to Indexed Snapshots
+
+- **Status** — Implemented in M5.
+- **Problem** — Indexed source excludes files and may have been built at another commit. A text-only comparison of the database cannot reliably establish file changes or renames.
+- **Decision** — Fetch exactly the selected Git commit objects into a temporary bare repository. Use Git's raw tree diff for file status and rename similarity, then compare bounded UTF-8 blob line sequences. Map edit intervals to stored symbols only when the indexed text matches the blob and the language parser accepts the file. Cache the resulting report by repository, ordered snapshot pair, and algorithm version.
+- **Alternatives** — Comparing only stored text would miss excluded files and Git rename information. Keeping a clone for each repository would allow offline comparisons at the cost of a cache lifecycle and more persistent storage.
+- **Implementation** — `packages/code_intel/git.py` runs bounded Git commands. `packages/code_intel/impact/git_diff.py` reads raw entries and eligible blobs. `packages/code_intel/impact/analysis.py` verifies and maps source. `apps/api/app/api/v1/impact.py` enforces scope and persists the report. The existing ingestion endpoint can index by full SHA.
+- **Trade-offs and scale** — An uncached comparison requires the remote to serve both commits. File status totals cover the tree diff within the Git output budget. The first 120 files, 16 MiB of blobs, and bounded per-file byte, line, and edit counts limit detailed analysis. Repeated comparisons reuse the saved result. PostgreSQL upgrade verification remains deferred.
+- **Consequences** — Deleted findings can point at the base snapshot. Unsupported text, invalid syntax, and ambiguous declarations do not become invented symbol edits.
+- **Reconsider when** — Repositories routinely exceed the detail budget or require offline comparison before a report exists.
+- **Interview explanation** — “Git establishes what changed at the tree level. I only attach a symbol if the indexed source matches that Git blob, and each link keeps the snapshot where the evidence exists.”
+
+### ADR-034: Traverse Recorded Consumers and Rank Review Priority
+
+- **Status** — Implemented in M5.
+- **Problem** — Stored edges point from callers to callees. A change is useful to review when its callers can be identified with finite paths, including on the old commit for deletions.
+- **Decision** — Walk inbound edges with multi-source breadth-first search on each snapshot. Keep a visited symbol set and one shortest path per affected symbol. File-only edits may contribute direct cross-file dependency candidates with a lower score. Rank by depth and recognized entrypoint or export evidence using an explicitly heuristic score.
+- **Alternatives** — Following outgoing edges would explain what the changed symbol calls. Enumerating all paths can multiply results on highly connected graphs and cycles.
+- **Implementation** — `packages/code_intel/impact/analysis.py` queries only the current frontier, verifies both edge endpoints are in the same snapshot, and returns exact call-site locations. TypeScript exports are persisted with newly indexed symbol metadata.
+- **Trade-offs and scale** — Four hops, bounded frontier batches, and bounded output keep work finite. A missing edge produces uncertainty, and one shortest path omits potentially useful alternatives. Previously indexed exports require re-ingestion to add declarations to their metadata.
+- **Consequences** — The graph shows direct consumers before distant ones. A high score prioritizes review and cannot establish defect likelihood.
+- **Reconsider when** — Measured graph coverage warrants typed resolution or reviewers need multiple competing paths per candidate.
+- **Interview explanation** — “A reverse breadth-first walk finds the nearest recorded consumers. I traverse both snapshots separately, label file-level evidence explicitly, and expose the call sites behind each priority.”
 
 ---
 

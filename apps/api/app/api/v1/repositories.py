@@ -152,7 +152,7 @@ async def ingest_repository(
     repo_version = RepositoryVersion(
         repository_id=repo.id,
         commit_hash=f"pending-{uuid4().hex}",
-        branch=payload.branch,
+        branch=payload.branch if payload.commit_sha is None else "(detached)",
         status="PENDING",
     )
     db.add(repo_version)
@@ -172,7 +172,10 @@ async def ingest_repository(
     # Helper function for background task with standalone session
     async def worker_task(run_id: str):
         async with AsyncSessionLocal() as bg_session:
-            await run_ingestion_pipeline(run_id, bg_session)
+            if payload.commit_sha is None:
+                await run_ingestion_pipeline(run_id, bg_session)
+            else:
+                await run_ingestion_pipeline(run_id, bg_session, commit_sha=payload.commit_sha.lower())
 
     background_tasks.add_task(worker_task, analysis_run.id)
 

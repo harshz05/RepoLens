@@ -667,18 +667,17 @@ $$I = \frac{\text{Fan-Out}}{\text{Fan-In} + \text{Fan-Out}}$$
 
 ## 11. Change Impact Analysis Engine
 
-The Change Impact Analysis Engine visualizes the cascade of changes when a developer edits a core function, database model, or API endpoint.
+Change impact compares two completed snapshots from one repository. Git tree metadata classifies file changes and supplies rename similarity. Eligible Git blobs supply line edits, and matching indexed source and parsed symbol ranges supply definition-level changes. Missing or unsupported source is reported at file level.
 
-### 7-Step Ripple Execution
+Reverse breadth-first traversal follows recorded callers separately in the base and target snapshots. Each impact carries a shortest recorded path with source coordinates, a direct or transitive distance, and a heuristic review priority. See [ADR-033](ARCHITECTURE_DECISIONS.md#adr-033-compare-git-trees-and-bind-evidence-to-indexed-snapshots) and [ADR-034](ARCHITECTURE_DECISIONS.md#adr-034-traverse-recorded-consumers-and-rank-review-priority).
 
 ```mermaid
 flowchart LR
-    A["Target Symbol (e.g. User Model)"] --> B["1. Query Symbol DB"]
-    B --> C["2. Traverse Downstream AST Callers"]
-    C --> D["3. Identify Affected API Endpoints"]
-    D --> E["4. Map API Endpoints to Frontend Components"]
-    E --> F["5. Compute Cumulative Blast Score"]
-    F --> G["6. Render Impact Node Map in React Flow"]
+    A["Base and target snapshots"] --> B["Git tree changes and text ranges"]
+    B --> C["Map edited ranges to indexed symbols"]
+    C --> D["Walk callers in each snapshot"]
+    D --> E["Attach call sites and review priority"]
+    E --> F["Store comparison report"]
 ```
 
 ---

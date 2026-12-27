@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 class IngestRepositoryRequest(BaseModel):
     github_url: str = Field(..., json_schema_extra={"example": "https://github.com/pallets/flask"})
     branch: str = Field(default="main", json_schema_extra={"example": "main"})
+    commit_sha: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{40}$")
 
 class IngestRepositoryResponse(BaseModel):
     repository_id: str

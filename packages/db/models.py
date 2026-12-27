@@ -131,6 +131,21 @@ class AnalysisRun(Base):
 
     repository_version: Mapped["RepositoryVersion"] = relationship("RepositoryVersion", back_populates="analysis_runs")
 
+class ImpactReport(Base):
+    __tablename__ = "impact_reports"
+    __table_args__ = (
+        UniqueConstraint("repository_id", "base_version_id", "target_version_id", "algorithm_version",
+                         name="uq_impact_report_snapshot_pair"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid_str)
+    repository_id: Mapped[str] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False)
+    base_version_id: Mapped[str] = mapped_column(ForeignKey("repository_versions.id", ondelete="CASCADE"), nullable=False)
+    target_version_id: Mapped[str] = mapped_column(ForeignKey("repository_versions.id", ondelete="CASCADE"), nullable=False)
+    algorithm_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    report_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
 class File(Base):
     __tablename__ = "files"
     __table_args__ = (

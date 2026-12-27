@@ -1,0 +1,122 @@
+import subprocess
+from pathlib import Path
+from uuid import uuid4
+
+from httpx import ASGITransport, AsyncClient
+import pytest
+
+from apps.api.app.api.v1 import impact
+from apps.api.app.main import app
+from packages.db.models import AnalysisRun, Repository, RepositoryVersion
+from packages.db.session import AsyncSessionLocal, init_db
+from services.worker.ingestion_worker import run_ingestion_pipeline
+
+
+def git(path: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-c", "user.name=RepoLens Tests", "-c", "user.email=test@example.invalid",
+         "-C", str(path), *args],
+        text=True,
+    ).strip()
+
+
+@pytest.fixture
+def two_commits(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "core.py").write_text("def calculation():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "retired.py").write_text("def retired():\n    return 5\n", encoding="utf-8")
+    (tmp_path / "service.py").write_text(
+        "from core import calculation\nfrom retired import retired\n\ndef handle():\n    return calculation() + retired()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from service import handle\nfrom facade import dashboard\n\n"
+        "@router.get('/result')\ndef endpoint():\n    return handle() or dashboard()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "facade.py").write_text(
+        "from routes import endpoint\n\ndef dashboard():\n    return endpoint()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "old notes.md").write_text("notes\n", encoding="utf-8")
+    (tmp_path / "asset.bin").write_bytes(b"\x00old")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "core.py").write_text("def calculation():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "service.py").write_text(
+        "from core import calculation\n\ndef handle():\n    return calculation()\n", encoding="utf-8",
+    )
+    (tmp_path / "retired.py").unlink()
+    git(tmp_path, "mv", "old notes.md", "new notes.md")
+    (tmp_path / "about.md").write_text("new document\n", encoding="utf-8")
+    (tmp_path / "asset.bin").write_bytes(b"\x00new")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "target")
+    return tmp_path, base, git(tmp_path, "rev-parse", "HEAD")
+
+
+async def index_commit(repository_id: str, sha: str) -> str:
+    async with AsyncSessionLocal() as session:
+        version = RepositoryVersion(
+            repository_id=repository_id, commit_hash=f"pending-{uuid4().hex}", branch="main",
+        )
+        session.add(version)
+        await session.flush()
+        run = AnalysisRun(repository_version_id=version.id)
+        session.add(run)
+        await session.commit()
+        await run_ingestion_pipeline(run.id, session, commit_sha=sha)
+        assert run.status == "COMPLETED", run.error_log
+        assert version.commit_hash == sha
+        return version.id
+
+
+async def test_compare_real_commits_and_trace_historical_and_current_consumers(two_commits, monkeypatch):
+    path, base_sha, target_sha = two_commits
+    await init_db()
+    async with AsyncSessionLocal() as session:
+        repository = Repository(owner=uuid4().hex, name="change-impact", github_url=path.as_uri())
+        other = Repository(owner=uuid4().hex, name="other", github_url="https://github.com/example/other")
+        session.add_all([repository, other])
+        await session.commit()
+
+    base_id = await index_commit(repository.id, base_sha)
+    target_id = await index_commit(repository.id, target_sha)
+    # Permit the temporary local Git repository at the API boundary. Git itself stays real.
+    monkeypatch.setattr(impact, "validate_github_url", lambda _: True)
+    request = {"base_version_id": base_id, "target_version_id": target_id}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        base_url = f"/api/v1/repositories/{repository.id}"
+        snapshots = await client.get(f"{base_url}/impact/snapshots")
+        assert [item["id"] for item in snapshots.json()] == [target_id, base_id]
+        response = await client.post(f"{base_url}/impact", json=request)
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert (report["base"]["commit_hash"], report["target"]["commit_hash"]) == (base_sha, target_sha)
+        assert report["file_counts"] == {"added": 1, "deleted": 1, "modified": 3, "renamed": 1}
+        by_path = {item["new_path"] or item["old_path"]: item for item in report["files"]}
+        assert by_path["new notes.md"]["old_path"] == "old notes.md"
+        assert by_path["new notes.md"]["similarity"] == 100
+        assert by_path["asset.bin"]["symbols"] == []
+        assert "Binary" in by_path["asset.bin"]["findings"][0]
+        assert by_path["about.md"]["symbols"] == []
+        assert by_path["core.py"]["hunks"][0]["target"]["start_line"] == 2
+        assert by_path["retired.py"]["symbols"][0]["kind"] == "deleted"
+        changed = by_path["core.py"]["symbols"][0]
+        assert changed["base"]["source"]["version_id"] == base_id
+        assert changed["target"]["source"]["version_id"] == target_id
+        targets = {(item["side"], item["symbol"]["name"]): item for item in report["impacts"]}
+        assert targets["target", "endpoint"]["symbol"]["entrypoint"]
+        # The service was edited too, so it is the nearest changed dependency.
+        assert targets["target", "endpoint"]["distance"] == 1
+        assert targets["target", "endpoint"]["path"][0]["call_site"]["file_path"] == "routes.py"
+        assert targets["base", "endpoint"]["path"][0]["call_site"]["version_id"] == base_id
+        dashboard = targets["target", "dashboard"]
+        assert dashboard["distance"] == 2
+        assert [step["caller"]["name"] for step in dashboard["path"]] == ["endpoint", "dashboard"]
+        assert dashboard["risk"] < targets["target", "endpoint"]["risk"]
+        assert len(report["impacts"]) == len(targets)
+        assert (await client.post(f"{base_url}/impact", json=request)).json()["id"] == report["id"]
+        denied = await client.post(f"/api/v1/repositories/{other.id}/impact", json=request)
+        assert denied.status_code == 404

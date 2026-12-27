@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from packages.db.session import init_db
 from apps.api.app.api.v1.repositories import router as repositories_router
+from apps.api.app.api.v1.impact import router as impact_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -36,6 +37,7 @@ app.add_middleware(
 )
 
 app.include_router(repositories_router, prefix="/api/v1")
+app.include_router(impact_router, prefix="/api/v1")
 
 @app.get("/")
 async def root():

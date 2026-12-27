@@ -68,4 +68,7 @@ Follow the source links while studying each flow. The architecture document incl
 
 ## M5 · Change impact analysis
 
-Change impact is planned. The current building blocks are source ranges, version records, inbound dependency edges, and the audit's bounded graph traversal. The [architecture design](ARCHITECTURE.md#11-change-impact-analysis-engine) describes the intended flow. Implementation details and interview questions belong here once the feature is delivered.
+- **Purpose** — Explain where a Git change can propagate and give a reviewer a short list of source locations to inspect.
+- **Flow** — Select two completed snapshots, fetch their actual commit objects, classify files with Git, compare text lines, and match edits to definitions only where source agrees. Then walk inbound edges separately on each side and persist the report. [Git comparison](../packages/code_intel/impact/git_diff.py) · [Impact engine](../packages/code_intel/impact/analysis.py)
+- **Algorithms and trade-offs** — A bounded sequence matcher compares physical lines. Multi-source breadth-first search handles cycles with a visited set and retains one shortest path. Risk weights depth, recognized routes, and recorded exports. File-only candidates have lower priority. A branch change, unsupported file, or incomplete graph can limit what RepoLens can establish.
+- **Interview question** — Why walk the base graph for deletions? A removed function has no target node, but prior callers are evidence of what depended on it. Keeping old paths linked to the base snapshot makes that evidence reproducible.

@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M5 — Indexed commit comparison and change impact
+
+- Index a full Git commit SHA and compare two completed snapshots. Report file status, rename similarity, real changed ranges, and symbol changes backed by matching indexed source.
+- Trace direct and transitive consumers separately in both snapshots, preserve precise call-site evidence, and flag cases where only module-level evidence or bounded traversal is available.
+
 ## M4 — Release validation
 
 - Declare SQLAlchemy's asyncio extra so clean installations include the async engine's `greenlet` dependency.

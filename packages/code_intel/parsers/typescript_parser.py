@@ -64,6 +64,7 @@ class TypeScriptTreeSitterParser(BaseLanguageParser):
         framework_meta: Dict[str, Any] = {"components": [], "hooks": [], "interfaces": []}
 
         exports: dict[str, str] = {}
+        exported_names: set[str] = set()
         framework_meta["exports"] = exports
 
         scope_stack: List[str] = []
@@ -444,8 +445,15 @@ class TypeScriptTreeSitterParser(BaseLanguageParser):
                 return
 
             elif node.type == "export_statement" and node.child_by_field_name("source") is None:
+                declaration = node.child_by_field_name("declaration")
+                if declaration is not None and not scope_stack:
+                    names = [declaration.child_by_field_name("name")]
+                    names.extend(
+                        child.child_by_field_name("name")
+                        for child in declaration.named_children if child.type == "variable_declarator"
+                    )
+                    exported_names.update(self.node_text(name, code_bytes) for name in names if name is not None)
                 if any(child.type == "default" for child in node.children):
-                    declaration = node.child_by_field_name("declaration")
                     local = declaration.child_by_field_name("name") if declaration else node.child_by_field_name("value")
                     if local is not None and local.type in ("identifier", "type_identifier"):
                         exports["default"] = self.node_text(local, code_bytes)
@@ -463,6 +471,10 @@ class TypeScriptTreeSitterParser(BaseLanguageParser):
                 traverse(child)
 
         traverse(root)
+        exported_names.update(exports.values())
+        for symbol in symbols:
+            if symbol.parent_fqn is None and symbol.name in exported_names:
+                symbol.metadata["exported"] = True
 
         return ExtractedFileContext(
             file_path=file_path,

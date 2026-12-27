@@ -1,5 +1,4 @@
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -21,6 +20,7 @@ from packages.code_intel.embeddings.provider import get_embedding_provider
 from packages.code_intel.file_filter import scan_repository_files
 from packages.code_intel.parsers.registry import parser_registry
 from packages.code_intel.graph.builder import DependencyGraphBuilder
+from packages.code_intel.git import fetch_commits, run_git
 from packages.code_intel.models import ExtractedFileContext
 
 class EventBroker:
@@ -98,32 +98,9 @@ def parse_repo_owner_name(github_url: str) -> tuple[str, str]:
     owner, name = urlsplit(github_url).path.strip("/").removesuffix(".git").rsplit("/", 1)
     return owner, name
 
-async def _git(*args: str, cwd: Path | None = None, timeout: float) -> bytes:
-    process = await asyncio.create_subprocess_exec(
-        "git", *args,
-        cwd=cwd,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    output = asyncio.create_task(process.communicate())
-    try:
-        stdout, stderr = await asyncio.wait_for(asyncio.shield(output), timeout)
-    except (TimeoutError, asyncio.CancelledError):
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        await output
-        raise
-    if process.returncode:
-        message = stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(message or f"git {args[0]} failed")
-    return stdout
-
-
-async def run_ingestion_pipeline(analysis_run_id: str, session: AsyncSession) -> None:
+async def run_ingestion_pipeline(
+    analysis_run_id: str, session: AsyncSession, *, commit_sha: str | None = None,
+) -> None:
     """Build draft records in memory and publish them together on completion."""
     claim = await session.execute(
         update(AnalysisRun)
@@ -144,11 +121,18 @@ async def run_ingestion_pipeline(analysis_run_id: str, session: AsyncSession) ->
         version.status = "IN_PROGRESS"
         await emit_progress(session, run, "CLONING", 10.0, f"Cloning repository {repo.github_url}...")
         temp_dir = Path(tempfile.mkdtemp(prefix=f"repolens_{analysis_run_id}_"))
-        await _git(
-            "clone", "--depth", "1", "--single-branch", "--branch", version.branch,
-            "--", repo.github_url, str(temp_dir), timeout=120,
-        )
-        commit_hash = (await _git("rev-parse", "--verify", "HEAD^{commit}", cwd=temp_dir, timeout=10)).decode().strip()
+        if commit_sha:
+            await run_git("init", "--quiet", cwd=temp_dir, timeout=10)
+            await fetch_commits(temp_dir, repo.github_url, commit_sha)
+            await run_git("checkout", "--quiet", "--detach", commit_sha, cwd=temp_dir, timeout=30)
+        else:
+            await run_git(
+                "clone", "--depth", "1", "--single-branch", "--branch", version.branch,
+                "--", repo.github_url, str(temp_dir), timeout=120,
+            )
+        commit_hash = (await run_git("rev-parse", "--verify", "HEAD^{commit}", cwd=temp_dir, timeout=10)).decode().strip()
+        if commit_sha and commit_hash != commit_sha:
+            raise RuntimeError("Git checked out a different commit than requested")
         if len(commit_hash) != 40 or any(char not in "0123456789abcdef" for char in commit_hash):
             raise RuntimeError("Git did not return a valid commit hash")
 
