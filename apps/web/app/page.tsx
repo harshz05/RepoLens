@@ -566,6 +566,7 @@ export default function CommandCenter() {
             ) : activeTab === "graph" ? (
               /* TAB 1: React Flow Dependency Graph */
               <DependencyGraph
+                key={selectedRepo.id}
                 repositoryId={selectedRepo.id}
                 onSelectSymbol={(symId) => {
                   // Optional symbol selection callback

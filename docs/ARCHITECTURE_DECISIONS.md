@@ -42,6 +42,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-027: Logical-Line Scanning for Pattern Rules](#adr-027-logical-line-scanning-for-pattern-rules)
 - [ADR-028: Completed Snapshots and Repository-Scoped Resource Lookups](#adr-028-completed-snapshots-and-repository-scoped-resource-lookups)
 - [ADR-029: Publish Independent Repository Snapshots Atomically](#adr-029-publish-independent-repository-snapshots-atomically)
+- [ADR-030: Resolve JavaScript and TypeScript Calls Through Local Imports](#adr-030-resolve-javascript-and-typescript-calls-through-local-imports)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -525,6 +526,23 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — An audit pinned to an older snapshot remains accessible. Re-ingestion of the same commit can publish a new index. Late clients can read the terminal progress result.
 - **When we should reconsider** — Introduce durable dispatch or database-backed staging when restart recovery and repository size exceed the local worker model.
 - **Interview explanation** — “A commit identifies Git content, and a snapshot identifies one analysis of that content. I separated those identities so retries never overwrite prior evidence and used one transaction as the publication boundary.”
+
+---
+
+### ADR-030: Resolve JavaScript and TypeScript Calls Through Local Imports
+
+- **Status** — Implemented in M4.
+- **Context and problem** — The extractor looked for an import-clause field that the installed Tree-sitter grammars do not expose. The resolver could then link a call to an unrelated same-named symbol in the repository.
+- **Chosen solution** — Extract runtime ES import bindings from the grammar's named nodes. Resolve relative module specifiers through normalized repository paths and resolve named, default, and namespace bindings against the selected file.
+- **Why this approach was selected** — The import declaration supplies evidence for both the intended module and the local identifier. It avoids depending on discovery order and does not require running code from the repository.
+- **Alternatives considered** — Retain the repository-wide name fallback or integrate the TypeScript compiler's module resolver.
+- **Why alternatives were rejected** — The fallback can create false graph edges. Compiler integration would add an external runtime and project configuration handling for cases that the current requirement does not need.
+- **Implementation details** — `packages/code_intel/parsers/typescript_parser.py` extracts bindings and local export aliases. `packages/code_intel/graph/builder.py` joins paths against indexed files, maps explicit import names, and leaves unresolved JavaScript and TypeScript calls unlinked. `tests/test_dependency_extractor.py` covers ordinary imports, type-only imports, and external-name collisions.
+- **Trade-offs and limitations** — TypeScript path aliases, package exports, barrel re-exports, and CommonJS destructured binding resolution remain outside this implementation. Dynamic receiver types are not inferred.
+- **Scalability implications** — Relative module lookup checks a bounded list of file paths against an in-memory index. The parser does not need to build a compiler project for each repository.
+- **Consequences** — A graph may have fewer edges when the only prior evidence was a global name match. Re-ingesting existing repositories applies the updated parser and resolver.
+- **When we should reconsider** — When benchmark repositories show that aliases, re-exports, or dynamic dispatch account for a significant share of missed edges, compare a project-aware resolver against measured precision and cost.
+- **Interview explanation** — “I used AST import bindings to constrain each cross-file lookup to the intended module. That made edges explainable and avoided linking unrelated same-named functions when a module could not be resolved.”
 
 ---
 

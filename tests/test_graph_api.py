@@ -93,8 +93,13 @@ async def test_graph_api_and_symbol_dependencies():
         node_ids = [n["id"] for n in graph_data["nodes"]]
         assert s1_id in node_ids
         assert s2_id in node_ids
+        handler = next(node for node in graph_data["nodes"] if node["id"] == s1_id)
+        assert handler["file_path"] == "src/app.py"
+        assert handler["line_range"] == [5, 10]
         assert graph_data["edges"][0]["source"] == s1_id
         assert graph_data["edges"][0]["target"] == s2_id
+        assert graph_data["edges"][0]["line_number"] == 7
+        assert graph_data["edges"][0]["file_path"] == "src/app.py"
 
         # 2. Test GET /api/v1/repositories/{id}/symbols/{symbol_id}/dependencies
         sym_resp = await client.get(f"/api/v1/repositories/{repo_id}/symbols/{s1_id}/dependencies")

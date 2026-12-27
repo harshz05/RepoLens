@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   ReactFlow,
   Background,
@@ -14,6 +14,7 @@ import {
   Node,
   Edge,
   NodeProps,
+  type NodeMouseHandler,
 } from "@xyflow/react";
 import {
   Layers,
@@ -35,15 +36,16 @@ type GraphNodeData = {
   label: string;
   fqn: string;
   kind: string;
-  filePath: string;
-  lineRange: [number, number];
-  signature?: string;
-  docstring?: string;
+  file_path: string;
+  line_range: [number, number];
+  signature?: string | null;
+  docstring?: string | null;
   isSelected?: boolean;
   [key: string]: unknown;
 };
 
 type SymbolNodeType = Node<GraphNodeData, "symbolNode">;
+type RelatedSymbol = { id: string; name: string; kind: string };
 
 // Custom Themed Symbol Node
 const SymbolNode = ({ data, selected }: NodeProps<SymbolNodeType>) => {
@@ -91,7 +93,7 @@ const SymbolNode = ({ data, selected }: NodeProps<SymbolNodeType>) => {
           {data.kind.replace("_", " ")}
         </span>
         <span className="text-[10px] font-mono text-gray-400">
-          L{data.lineRange?.[0]}
+          L{data.line_range?.[0]}
         </span>
       </div>
 
@@ -99,10 +101,10 @@ const SymbolNode = ({ data, selected }: NodeProps<SymbolNodeType>) => {
         {data.label}
       </div>
 
-      {data.filePath && (
+      {data.file_path && (
         <div className="text-[10px] font-mono text-gray-400 truncate mt-1 flex items-center gap-1">
           <FileCode className="w-3 h-3 text-gray-400 shrink-0" />
-          <span className="truncate">{data.filePath}</span>
+          <span className="truncate">{data.file_path}</span>
         </div>
       )}
 
@@ -137,8 +139,8 @@ export default function DependencyGraph({
   const [graphData, setGraphData] = useState<{
     total_nodes: number;
     total_edges: number;
-    nodes: any[];
-    edges: any[];
+    nodes: GraphNodeData[];
+    edges: { id: string; source: string; target: string; label: string }[];
     files_count: number;
   } | null>(null);
 
@@ -153,12 +155,15 @@ export default function DependencyGraph({
   // Selected Node in Graph
   const [selectedNodeData, setSelectedNodeData] = useState<GraphNodeData | null>(null);
   const [selectedSymbolDetail, setSelectedSymbolDetail] = useState<{
-    symbol: any;
-    callers: any[];
-    callees: any[];
+    callers: RelatedSymbol[];
+    callees: RelatedSymbol[];
   } | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const detailRequest = useRef<AbortController | null>(null);
 
-  const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
+  useEffect(() => () => detailRequest.current?.abort(), []);
+
+  const [nodes, setNodes, onNodesChange] = useNodesState<SymbolNodeType>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -192,7 +197,7 @@ export default function DependencyGraph({
     if (!graphData) return [];
     const files = new Set<string>();
     graphData.nodes.forEach((n) => {
-      if (n.filePath) files.add(n.filePath);
+      if (n.file_path) files.add(n.file_path);
     });
     return Array.from(files).sort();
   }, [graphData]);
@@ -206,7 +211,7 @@ export default function DependencyGraph({
       const matchesSearch =
         !searchQuery ||
         n.label.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        n.filePath.toLowerCase().includes(searchQuery.toLowerCase());
+        n.file_path.toLowerCase().includes(searchQuery.toLowerCase());
 
       const matchesKind =
         selectedKind === "ALL" ||
@@ -217,7 +222,7 @@ export default function DependencyGraph({
         (selectedKind === "INTERFACES" && n.kind === "interface");
 
       const matchesFile =
-        selectedFileFilter === "ALL" || n.filePath === selectedFileFilter;
+        selectedFileFilter === "ALL" || n.file_path === selectedFileFilter;
 
       return matchesSearch && matchesKind && matchesFile;
     });
@@ -225,17 +230,17 @@ export default function DependencyGraph({
     const activeNodeIds = new Set(filteredRawNodes.map((n) => n.id));
 
     // Layout computation: Organize nodes by file clusters
-    const fileGroups: { [file: string]: any[] } = {};
-    filteredRawNodes.forEach((n) => {
-      const f = n.filePath || "root";
-      if (!fileGroups[f]) fileGroups[f] = [];
-      fileGroups[f].push(n);
+    const fileGroups = new Map<string, GraphNodeData[]>();
+    filteredRawNodes.forEach((node) => {
+      const group = fileGroups.get(node.file_path);
+      if (group) group.push(node);
+      else fileGroups.set(node.file_path, [node]);
     });
 
-    const flowNodes: Node[] = [];
+    const flowNodes: SymbolNodeType[] = [];
     let fileCol = 0;
 
-    Object.entries(fileGroups).forEach(([file, syms]) => {
+    fileGroups.forEach((syms) => {
       syms.forEach((sym, rowIdx) => {
         flowNodes.push({
           id: sym.id,
@@ -244,16 +249,7 @@ export default function DependencyGraph({
             x: fileCol * 360 + 50,
             y: rowIdx * 160 + 50,
           },
-          data: {
-            id: sym.id,
-            label: sym.label,
-            fqn: sym.fqn,
-            kind: sym.kind,
-            filePath: sym.filePath,
-            lineRange: sym.lineRange,
-            signature: sym.signature,
-            docstring: sym.docstring,
-          },
+          data: sym,
         });
       });
       fileCol++;
@@ -297,23 +293,25 @@ export default function DependencyGraph({
   }, [graphData, searchQuery, selectedKind, selectedFileFilter, selectedNodeData, setNodes, setEdges]);
 
   // On Node Click -> Load callers & callees
-  const handleNodeClick = async (_: any, node: Node) => {
-    const nodeData = node.data as unknown as GraphNodeData;
-    setSelectedNodeData(nodeData);
-    if (onSelectSymbol) {
-      onSelectSymbol(node.id);
-    }
+  const handleNodeClick: NodeMouseHandler<SymbolNodeType> = async (_, node) => {
+    detailRequest.current?.abort();
+    const request = new AbortController();
+    detailRequest.current = request;
+    setSelectedNodeData(node.data);
+    setSelectedSymbolDetail(null);
+    setDetailError(null);
+    onSelectSymbol?.(node.id);
 
     try {
       const res = await fetch(
-        `${API_BASE}/api/v1/repositories/${repositoryId}/symbols/${node.id}/dependencies`
+        `${API_BASE}/api/v1/repositories/${repositoryId}/symbols/${node.id}/dependencies`,
+        { signal: request.signal },
       );
-      if (res.ok) {
-        const detail = await res.json();
-        setSelectedSymbolDetail(detail);
-      }
+      if (!res.ok) throw new Error("Could not load symbol dependencies.");
+      const detail = await res.json();
+      if (!request.signal.aborted) setSelectedSymbolDetail(detail);
     } catch {
-      // Keep existing data
+      if (!request.signal.aborted) setDetailError("Could not load symbol dependencies.");
     }
   };
 
@@ -459,11 +457,14 @@ export default function DependencyGraph({
                   {selectedNodeData.label}
                 </h3>
                 <div className="text-[11px] font-mono text-gray-400 mt-1">
-                  {selectedNodeData.filePath}:{selectedNodeData.lineRange?.[0]}
+                  {selectedNodeData.file_path}:{selectedNodeData.line_range?.[0]}
                 </div>
               </div>
               <button
-                onClick={() => setSelectedNodeData(null)}
+                onClick={() => {
+                  detailRequest.current?.abort();
+                  setSelectedNodeData(null);
+                }}
                 className="text-gray-500 hover:text-white text-xs font-mono"
               >
                 ✕
@@ -492,12 +493,17 @@ export default function DependencyGraph({
               </div>
             )}
 
+            {detailError && <p role="alert" className="text-xs text-electric-rose">{detailError}</p>}
+            {!detailError && !selectedSymbolDetail && (
+              <p role="status" className="text-xs text-gray-400">Loading symbol dependencies...</p>
+            )}
+            {selectedSymbolDetail && <>
             {/* Callers (Incoming Dependencies) */}
             <div className="space-y-2">
               <div className="text-[10px] font-mono uppercase text-gray-400 font-bold flex items-center justify-between">
                 <span>Callers / Upstream ({selectedSymbolDetail?.callers.length || 0})</span>
               </div>
-              {!selectedSymbolDetail || selectedSymbolDetail.callers.length === 0 ? (
+              {selectedSymbolDetail.callers.length === 0 ? (
                 <p className="text-[11px] text-gray-500 italic">No incoming calls detected.</p>
               ) : (
                 <div className="space-y-1.5 max-h-36 overflow-y-auto">
@@ -520,7 +526,7 @@ export default function DependencyGraph({
               <div className="text-[10px] font-mono uppercase text-gray-400 font-bold flex items-center justify-between">
                 <span>Callees / Downstream ({selectedSymbolDetail?.callees.length || 0})</span>
               </div>
-              {!selectedSymbolDetail || selectedSymbolDetail.callees.length === 0 ? (
+              {selectedSymbolDetail.callees.length === 0 ? (
                 <p className="text-[11px] text-gray-500 italic">No outgoing calls detected.</p>
               ) : (
                 <div className="space-y-1.5 max-h-36 overflow-y-auto">
@@ -537,6 +543,7 @@ export default function DependencyGraph({
                 </div>
               )}
             </div>
+            </>}
           </div>
         )}
       </div>

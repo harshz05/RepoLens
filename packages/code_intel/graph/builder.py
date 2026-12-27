@@ -1,4 +1,5 @@
 from pathlib import Path
+import posixpath
 from typing import List, Dict, Optional, Tuple, Set, Any
 from packages.code_intel.models import (
     ExtractedSymbol,
@@ -20,6 +21,7 @@ class DependencyGraphBuilder:
         self.name_index: Dict[str, List[ExtractedSymbol]] = {}
         self.file_symbols: Dict[str, List[ExtractedSymbol]] = {}
         self.file_imports: Dict[str, List[RawImportReference]] = {}
+        self.file_exports: Dict[str, Dict[str, str]] = {}
         self.class_methods: Dict[str, Dict[str, ExtractedSymbol]] = {}
 
         self._build_indexes()
@@ -33,6 +35,7 @@ class DependencyGraphBuilder:
             norm_file = self._normalize_path(ctx.file_path)
             self.file_symbols[norm_file] = ctx.symbols
             self.file_imports[norm_file] = ctx.imports
+            self.file_exports[norm_file] = ctx.framework_metadata.get("exports", {})
 
             for sym in ctx.symbols:
                 self.fqn_index[sym.fully_qualified_name] = sym
@@ -47,8 +50,28 @@ class DependencyGraphBuilder:
                         self.class_methods[sym.parent_fqn] = {}
                     self.class_methods[sym.parent_fqn][sym.name] = sym
 
-    def _resolve_module_to_file(self, module_str: str, source_file: str) -> Optional[str]:
+    def _resolve_module_to_file(self, module_str: str, source_file: str, language: str) -> Optional[str]:
         """Convert an import module string (e.g. 'utils.crypto' or './helpers') to a project file path."""
+        if language in {"typescript", "javascript"}:
+            if not module_str.startswith(("./", "../")):
+                return None
+            base = posixpath.normpath(posixpath.join(posixpath.dirname(source_file), module_str))
+            if base == ".." or base.startswith("../"):
+                return None
+            stem, extension = posixpath.splitext(base)
+            alternatives = {
+                ".js": (".ts", ".tsx", ".jsx"),
+                ".mjs": (".mts",),
+                ".cjs": (".cts",),
+                ".jsx": (".tsx",),
+            }
+            extensions = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+            candidates = [base]
+            candidates.extend(stem + suffix for suffix in alternatives.get(extension, ()))
+            candidates.extend(base + suffix for suffix in extensions)
+            candidates.extend(f"{base}/index{suffix}" for suffix in extensions)
+            return next((path for path in candidates if path in self.file_symbols), None)
+
         source_dir = Path(source_file).parent
 
         # 1. Handle relative imports ('./foo', '../bar', '.utils')
@@ -96,14 +119,16 @@ class DependencyGraphBuilder:
             imports = self.file_imports.get(source_file, [])
             local_symbols = self.file_symbols.get(source_file, [])
             local_symbol_names = {s.name: s for s in local_symbols}
+            strict_modules = ctx.language in {"typescript", "javascript"}
 
             # Map imported names to target files/symbols
-            import_symbol_map: Dict[str, Tuple[str, str]] = {}  # name_in_file -> (target_file, target_sym_name)
+            import_symbol_map: Dict[str, Tuple[Optional[str], str]] = {}
             for imp in imports:
-                target_file = self._resolve_module_to_file(imp.module_name, source_file)
-                if target_file:
-                    name_key = imp.alias or imp.imported_symbol or imp.module_name
-                    target_sym = imp.imported_symbol or name_key
+                target_file = self._resolve_module_to_file(imp.module_name, source_file, ctx.language)
+                name_key = imp.alias or imp.imported_symbol
+                if name_key or not strict_modules:
+                    name_key = name_key or imp.module_name
+                    target_sym = imp.imported_symbol or "*"
                     import_symbol_map[name_key] = (target_file, target_sym)
 
             for call in ctx.calls:
@@ -114,6 +139,7 @@ class DependencyGraphBuilder:
                 call_type = call.call_type
 
                 target_sym: Optional[ExtractedSymbol] = None
+                explicit_binding = import_symbol_map.get(callee_module or callee_name)
 
                 # Strategy 1: Intra-Class method call (self.foo(), this.foo())
                 if callee_module in ("self", "this") and caller_fqn:
@@ -121,42 +147,30 @@ class DependencyGraphBuilder:
                     if parent_class_fqn in self.class_methods:
                         target_sym = self.class_methods[parent_class_fqn].get(callee_name)
 
-                # Strategy 2: Intra-File function or class reference
-                if not target_sym and callee_name in local_symbol_names:
+                # Qualified JS calls require a recognized receiver or module binding.
+                allow_local_lookup = not strict_modules or not callee_module
+                if target_sym is None and explicit_binding is None and allow_local_lookup and callee_name in local_symbol_names:
                     candidate = local_symbol_names[callee_name]
                     # Avoid self-referencing loop unless recursive
                     if candidate.fully_qualified_name != caller_fqn:
                         target_sym = candidate
 
-                # Strategy 3: Explicit Imported Symbol
-                if not target_sym and callee_name in import_symbol_map:
-                    tgt_file, tgt_name = import_symbol_map[callee_name]
-                    tgt_fqn = f"{tgt_file}::{tgt_name}"
-                    if tgt_fqn in self.fqn_index:
-                        target_sym = self.fqn_index[tgt_fqn]
-                    elif tgt_file in self.file_symbols:
-                        # Find symbol in target file
-                        for s in self.file_symbols[tgt_file]:
-                            if s.name == tgt_name:
-                                target_sym = s
-                                break
-
-                # Strategy 4: Imported Module Call (e.g. `utils.format_date()`)
-                if not target_sym and callee_module and callee_module in import_symbol_map:
-                    tgt_file, _ = import_symbol_map[callee_module]
-                    tgt_fqn = f"{tgt_file}::{callee_name}"
-                    if tgt_fqn in self.fqn_index:
-                        target_sym = self.fqn_index[tgt_fqn]
+                if target_sym is None and explicit_binding:
+                    target_file, imported_name = explicit_binding
+                    if target_file and (not callee_module or imported_name == "*"):
+                        export_name = callee_name if callee_module else imported_name
+                        local_name = self.file_exports[target_file].get(export_name, export_name)
+                        target_sym = self.fqn_index.get(f"{target_file}::{local_name}")
 
                 # Strategy 5: Class Inheritance
-                if not target_sym and call_type == "inheritance":
+                if not target_sym and not strict_modules and not explicit_binding and call_type == "inheritance":
                     if callee_name in local_symbol_names:
                         target_sym = local_symbol_names[callee_name]
                     elif callee_name in self.name_index and len(self.name_index[callee_name]) == 1:
                         target_sym = self.name_index[callee_name][0]
 
                 # Strategy 6: Unique Unambiguous Global Match (Confidence 0.85)
-                if not target_sym and callee_name in self.name_index:
+                if not target_sym and not strict_modules and not explicit_binding and callee_name in self.name_index:
                     candidates = self.name_index[callee_name]
                     # If exactly one symbol with this name exists project-wide
                     if len(candidates) == 1:
@@ -212,8 +226,8 @@ class DependencyGraphBuilder:
                 "fqn": fqn,
                 "label": sym.name,
                 "kind": sym.kind,
-                "filePath": sym.file_path or "",
-                "lineRange": [sym.start_line, sym.end_line],
+                "file_path": sym.file_path or "",
+                "line_range": [sym.start_line, sym.end_line],
                 "signature": sym.signature or "",
                 "docstring": sym.docstring or "",
                 "metadata": sym.metadata,
@@ -230,8 +244,8 @@ class DependencyGraphBuilder:
                 "target": target_id,
                 "type": dep.dependency_type,
                 "label": dep.dependency_type,
-                "lineNumber": dep.line_number,
-                "filePath": dep.file_path,
+                "line_number": dep.line_number,
+                "file_path": dep.file_path,
             })
 
         return {

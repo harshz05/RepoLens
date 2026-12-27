@@ -416,7 +416,7 @@ async def get_repository_graph(
                 fqn=s.fully_qualified_name,
                 kind=s.kind,
                 file_path=f_path,
-                line_range=[s.start_line, s.end_line],
+                line_range=(s.start_line, s.end_line),
                 signature=s.signature,
                 docstring=s.docstring,
             )

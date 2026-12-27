@@ -63,3 +63,50 @@ def register_user(raw_pwd: str):
     ]
     assert len(auth_to_crypto) == 1
     assert auth_to_crypto[0].dependency_type in ("call", "instantiates")
+
+
+@pytest.mark.parametrize("mode, extension", [("typescript", "ts"), ("tsx", "tsx"), ("javascript", "js")])
+def test_ecmascript_imports_resolve_declared_targets(mode, extension):
+    parser = TypeScriptTreeSitterParser(mode)
+    entry = parser.parse(b"""
+import start, { prepare as initialize } from "../shared/worker.js";
+import * as api from "../router";
+import { remote } from "external-library";
+import "../setup";
+export function main() {
+    start();
+    initialize();
+    api.serve();
+    remote();
+}
+""", f"src/feature/main.{extension}")
+    worker = parser.parse(b"""
+export default function boot() {}
+function setup() {}
+export { setup as prepare };
+""", f"src/shared/worker.{extension}")
+    router = parser.parse(b"export function serve() {}", f"src/router/index.{extension}")
+    decoy = parser.parse(b"export function remote() {} export function serve() {}", f"src/decoy.{extension}")
+    assert [(item.module_name, item.imported_symbol, item.alias) for item in entry.imports] == [
+        ("../shared/worker.js", "default", "start"),
+        ("../shared/worker.js", "prepare", "initialize"),
+        ("../router", "*", "api"),
+        ("external-library", "remote", None),
+        ("../setup", None, None),
+    ]
+    dependencies = DependencyGraphBuilder([entry, decoy, worker, router]).resolve_dependencies()
+    assert {edge.callee_fqn for edge in dependencies} == {
+        f"src/shared/worker.{extension}::boot",
+        f"src/shared/worker.{extension}::setup",
+        f"src/router/index.{extension}::serve",
+    }
+
+
+def test_typescript_ignores_type_only_import_bindings():
+    parser = TypeScriptTreeSitterParser("typescript")
+    entry = parser.parse(b"""
+import type { Widget } from "./types";
+import { type Model, run } from "./worker";
+export function main() { run(); }
+""", "src/main.ts")
+    assert [(item.module_name, item.imported_symbol) for item in entry.imports] == [("./worker", "run")]

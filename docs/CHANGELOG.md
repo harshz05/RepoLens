@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Graph contracts and ECMAScript imports
+
+- Display source paths and line ranges from the graph API. Fix path search and file filtering, and clear stale dependency details when selecting another symbol.
+- Resolve relative ES imports for JavaScript, TypeScript, and TSX, including aliases, namespace bindings, and local default exports. Re-ingest to rebuild existing graphs.
+
 ## M4 — Ingestion retries and snapshot publication
 
 - Publish a complete index in one transaction. Failed attempts preserve earlier source and audit evidence, and the same commit can be re-indexed independently.

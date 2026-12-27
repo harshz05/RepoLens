@@ -70,7 +70,7 @@ class GraphNodeSchema(BaseModel):
     fqn: str
     kind: str
     file_path: str
-    line_range: List[int]
+    line_range: tuple[int, int]
     signature: Optional[str] = None
     docstring: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)

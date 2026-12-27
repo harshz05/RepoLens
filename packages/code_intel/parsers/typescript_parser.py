@@ -63,6 +63,9 @@ class TypeScriptTreeSitterParser(BaseLanguageParser):
         imports: List[RawImportReference] = []
         framework_meta: Dict[str, Any] = {"components": [], "hooks": [], "interfaces": []}
 
+        exports: dict[str, str] = {}
+        framework_meta["exports"] = exports
+
         scope_stack: List[str] = []
         current_class: Optional[str] = None
 
@@ -406,68 +409,54 @@ class TypeScriptTreeSitterParser(BaseLanguageParser):
                         )
                     )
 
-            # 8. Import Statements (`import { a, b as c } from './mod'`)
             elif node.type == "import_statement":
-                s_line, _, _, _ = self.get_line_col(node)
-                source_node = node.child_by_field_name("source")
-                if source_node:
-                    mod_path = self.node_text(source_node, code_bytes).strip("'\"")
-                    is_rel = mod_path.startswith(".")
+                source = node.child_by_field_name("source")
+                clause = next((child for child in node.named_children if child.type == "import_clause"), None)
+                if source is None or any(child.type == "type" for child in node.children):
+                    return
+                module = self.node_text(source, code_bytes)[1:-1]
+                line, _, _, _ = self.get_line_col(node)
+                bindings: list[tuple[str | None, str | None]] = []
+                if clause is None:
+                    bindings.append((None, None))  # Side-effect import
+                else:
+                    for child in clause.named_children:
+                        if child.type == "identifier":
+                            bindings.append(("default", self.node_text(child, code_bytes)))
+                        elif child.type == "namespace_import" and child.named_children:
+                            bindings.append(("*", self.node_text(child.named_children[-1], code_bytes)))
+                        elif child.type == "named_imports":
+                            for spec in child.named_children:
+                                if spec.type != "import_specifier" or any(part.type == "type" for part in spec.children):
+                                    continue
+                                name = spec.child_by_field_name("name")
+                                alias = spec.child_by_field_name("alias")
+                                if name is not None:
+                                    bindings.append((
+                                        self.node_text(name, code_bytes),
+                                        self.node_text(alias, code_bytes) if alias is not None else None,
+                                    ))
 
-                    # Named imports or default imports
-                    import_clause = node.child_by_field_name("clause") or node
-                    named_imports_node = None
-                    for child in import_clause.children:
-                        if child.type == "named_imports":
-                            named_imports_node = child
-                            break
-                        elif child.type == "identifier":  # Default import
-                            def_name = self.node_text(child, code_bytes)
-                            imports.append(
-                                RawImportReference(
-                                    module_name=mod_path,
-                                    imported_symbol=def_name,
-                                    alias=None,
-                                    is_relative=is_rel,
-                                    file_path=file_path,
-                                    line_number=s_line,
-                                )
-                            )
+                imports.extend(
+                    RawImportReference(module, imported, alias, module.startswith("."), file_path, line)
+                    for imported, alias in bindings
+                )
+                return
 
-                    if named_imports_node:
-                        for spec in named_imports_node.children:
-                            if spec.type == "import_specifier":
-                                name_c = spec.child_by_field_name("name")
-                                alias_c = spec.child_by_field_name("alias")
-                                if name_c:
-                                    imports.append(
-                                        RawImportReference(
-                                            module_name=mod_path,
-                                            imported_symbol=self.node_text(name_c, code_bytes),
-                                            alias=self.node_text(alias_c, code_bytes) if alias_c else None,
-                                            is_relative=is_rel,
-                                            file_path=file_path,
-                                            line_number=s_line,
-                                        )
-                                    )
-
-                    # Namespace import (`import * as Foo from './mod'`)
-                    for child in import_clause.children:
-                        if child.type == "namespace_import":
-                            ns_ident = None
-                            for sub in child.children:
-                                if sub.type == "identifier":
-                                    ns_ident = self.node_text(sub, code_bytes)
-                            imports.append(
-                                RawImportReference(
-                                    module_name=mod_path,
-                                    imported_symbol="*",
-                                    alias=ns_ident,
-                                    is_relative=is_rel,
-                                    file_path=file_path,
-                                    line_number=s_line,
-                                )
-                            )
+            elif node.type == "export_statement" and node.child_by_field_name("source") is None:
+                if any(child.type == "default" for child in node.children):
+                    declaration = node.child_by_field_name("declaration")
+                    local = declaration.child_by_field_name("name") if declaration else node.child_by_field_name("value")
+                    if local is not None and local.type in ("identifier", "type_identifier"):
+                        exports["default"] = self.node_text(local, code_bytes)
+                for child in node.named_children:
+                    if child.type != "export_clause":
+                        continue
+                    for spec in child.named_children:
+                        name = spec.child_by_field_name("name")
+                        alias = spec.child_by_field_name("alias")
+                        if name is not None:
+                            exports[self.node_text(alias or name, code_bytes)] = self.node_text(name, code_bytes)
 
             # Recurse children
             for child in node.children:
