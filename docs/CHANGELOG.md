@@ -10,6 +10,7 @@ One entry per shipped commit/sprint, newest first.
 - Explain selected comparisons in chat with validated change and dependency citations and an offline evidence summary.
 - Verify the production workflow against two pinned Flask commits and two pinned Ky commits. See [M5 release validation](M5_RELEASE_VALIDATION.md).
 - Flag omitted detail when source or traversal budgets are reached. Keep path-focused explanations tied to Git ranges from the relevant snapshot and file.
+- Resolve Python absolute imports using complete module paths. Historical rename evidence no longer depends on which matching filename is scanned first.
 
 ## M4 — Release validation
 

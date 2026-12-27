@@ -612,6 +612,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Reconsider when** — Measured graph coverage warrants typed resolution or reviewers need multiple competing paths per candidate.
 - **Interview explanation** — “A reverse breadth-first walk finds the nearest recorded consumers. I traverse both snapshots separately, label file-level evidence explicitly, and expose the call sites behind each priority.”
 - **Release verification** — The comparison flags report truncation when blob or line budgets omit file detail. Traversal checks for a recorded unvisited consumer beyond the last level, so a path ending exactly at the limit only triggers the depth warning when evidence was left out.
+- **Historical graph correctness** — Python absolute imports resolve an exact file or package first, then a unique complete path under a source root. A similarly named file or ambiguous source-root match must not become a dependency edge. Re-index existing snapshots to rebuild edges with this resolver.
 
 ### ADR-035: Ground Impact Chat in Saved Report Evidence
 

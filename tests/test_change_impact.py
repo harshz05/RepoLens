@@ -7,7 +7,9 @@ import pytest
 
 from apps.api.app.api.v1 import impact
 from apps.api.app.main import app
+from packages.code_intel.graph.builder import DependencyGraphBuilder
 from packages.code_intel.impact.git_diff import MAX_FILE_BYTES, MAX_FILES, MAX_LINES
+from packages.code_intel.parsers.registry import parser_registry
 from packages.db.models import AnalysisRun, Repository, RepositoryVersion
 from packages.db.session import AsyncSessionLocal, init_db
 from packages.code_intel.rag.service import CodebaseRAGService
@@ -20,6 +22,24 @@ def git(path: Path, *args: str) -> str:
          "-C", str(path), *args],
         text=True,
     ).strip()
+
+
+def test_python_import_matches_a_complete_module_path():
+    consumer = parser_registry.parse_file(
+        b"from old_module import dependency\ndef caller():\n    return dependency()\n",
+        "uses_old_module.py",
+    )
+    definition = b"def dependency():\n    pass\n"
+    exact = parser_registry.parse_file(definition, "old_module.py")
+    prefixed = parser_registry.parse_file(definition, "src/old_module.py")
+    duplicate = parser_registry.parse_file(definition, "other/old_module.py")
+    assert consumer and exact and prefixed and duplicate
+
+    edges = DependencyGraphBuilder([consumer, prefixed, exact]).resolve_dependencies()
+    assert [edge.callee_fqn for edge in edges] == ["old_module.py::dependency"]
+    edges = DependencyGraphBuilder([consumer, prefixed]).resolve_dependencies()
+    assert [edge.callee_fqn for edge in edges] == ["src/old_module.py::dependency"]
+    assert DependencyGraphBuilder([consumer, prefixed, duplicate]).resolve_dependencies() == []
 
 
 @pytest.fixture

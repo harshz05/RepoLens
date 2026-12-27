@@ -89,17 +89,16 @@ class DependencyGraphBuilder:
                 if test_path in self.file_symbols:
                     return test_path
 
-        # 2. Handle absolute module paths ('packages.db.models', 'apps/api/app/schemas')
-        mod_as_path = module_str.replace(".", "/")
-        for file_p in self.file_symbols.keys():
-            if file_p.startswith(mod_as_path) or mod_as_path in file_p:
-                return file_p
-            # Check without extension
-            file_no_ext = str(Path(file_p).with_suffix("")).replace("\\", "/")
-            if file_no_ext.endswith(mod_as_path):
-                return file_p
-
-        return None
+        # Prefer the exact module or package. A source-root prefix is valid only
+        # when there is one complete path match, independent of scan order.
+        module_path = module_str.replace(".", "/")
+        candidates = (f"{module_path}.py", f"{module_path}/__init__.py")
+        for candidate in candidates:
+            if candidate in self.file_symbols:
+                return candidate
+        suffixes = tuple(f"/{candidate}" for candidate in candidates)
+        matches = [path for path in self.file_symbols if path.endswith(suffixes)]
+        return matches[0] if len(matches) == 1 else None
 
     def resolve_dependencies(
         self,
