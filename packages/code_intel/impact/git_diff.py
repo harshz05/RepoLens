@@ -10,6 +10,7 @@ MAX_FILE_BYTES = 256 * 1024
 MAX_BLOB_BYTES = 16 * 1024 * 1024
 MAX_LINES = 8000
 MAX_HUNKS = 120
+BLOB_BUDGET_EXCEEDED = "Source exceeds the comparison budget"
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ async def _read_blobs(directory: Path, changes: list[GitChange]) -> tuple[dict[s
             continue
         size = int(fields[0])
         if size > MAX_FILE_BYTES or size > remaining:
-            omitted[oid] = "Source exceeds the comparison budget"
+            omitted[oid] = BLOB_BUDGET_EXCEEDED
             continue
         eligible.append(oid)
         remaining -= size

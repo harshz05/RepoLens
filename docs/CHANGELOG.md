@@ -9,6 +9,7 @@ One entry per shipped commit/sprint, newest first.
 - Add a Change Impact workspace with changed-file filters, a path view in the existing graph, and source navigation to the snapshot and line cited.
 - Explain selected comparisons in chat with validated change and dependency citations and an offline evidence summary.
 - Verify the production workflow against two pinned Flask commits and two pinned Ky commits. See [M5 release validation](M5_RELEASE_VALIDATION.md).
+- Flag omitted detail when source or traversal budgets are reached. Keep path-focused explanations tied to Git ranges from the relevant snapshot and file.
 
 ## M4 — Release validation
 

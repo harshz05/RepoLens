@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from packages.code_intel.impact.git_diff import (
-    MAX_FILES, MAX_HUNKS, MAX_LINES, GitChange, changed_ranges, compare_git, physical_lines,
+    BLOB_BUDGET_EXCEEDED, MAX_FILES, MAX_HUNKS, MAX_LINES, GitChange, changed_ranges, compare_git, physical_lines,
 )
 from packages.code_intel.impact.schemas import (
     AffectedSymbol, FileChange, Hunk, ImpactReportSchema, ImpactStep, Location,
@@ -23,6 +23,7 @@ MAX_ROWS = 160
 MAX_EDGES_PER_LEVEL = 2400
 MAX_SYMBOLS_PER_FILE = 50
 EDGE_TYPES = ("call", "method_call", "instantiates", "inheritance")
+LINE_BUDGET_EXCEEDED = "Line count exceeds the comparison budget"
 
 
 def snapshot_ref(version: RepositoryVersion) -> SnapshotRef:
@@ -147,7 +148,7 @@ def _git_lines(change: GitChange, blobs: dict[str, bytes], omitted: dict[str, st
         except UnicodeDecodeError:
             return None, "Source is not UTF-8"
         if len(lines) > MAX_LINES:
-            return None, "Line count exceeds the comparison budget"
+            return None, LINE_BUDGET_EXCEEDED
         result.append(lines)
     return (result[0], result[1]), None
 
@@ -245,6 +246,11 @@ async def _walk(
             next_frontier[caller_row.id] = (root, change, path)
         frontier = next_frontier
 
+    if frontier and not truncated:
+        remaining = await session.execute(
+            stmt.where(callee.id.in_(frontier), caller.id.not_in(seen)).order_by(None).limit(1)
+        )
+        truncated = remaining.first() is not None
     if file_seeds:
         rows = (await session.execute(stmt.where(callee_file.id.in_(file_seeds), caller_file.id != callee_file.id))).all()
         truncated |= len(rows) > MAX_EDGES_PER_LEVEL
@@ -303,6 +309,7 @@ async def build_report(session: AsyncSession, report_id: str, remote: str,
         lines, issue = _git_lines(change, blobs, omitted)
         if lines is None:
             row.findings.append(issue)
+            truncated |= issue in {BLOB_BUDGET_EXCEEDED, LINE_BUDGET_EXCEEDED}
             continue
         old_lines, new_lines = lines
         ranges = await asyncio.to_thread(changed_ranges, old_lines, new_lines)
@@ -358,7 +365,7 @@ async def build_report(session: AsyncSession, report_id: str, remote: str,
     if len(changes) > MAX_FILES:
         notes.append(f"Changed-file totals cover the full diff. Only the first {MAX_FILES} files were analyzed.")
     if old_truncated or new_truncated:
-        notes.append("The traversal reached its result, root, or edge budget. Additional impacts may exist.")
+        notes.append("The traversal reached a result, root, edge, or depth budget. Additional impacts may exist.")
     return ImpactReportSchema(
         id=report_id, base=snapshot_ref(base), target=snapshot_ref(target),
         total_files=len(changes), file_counts=counts, files=files, impacts=impacts,

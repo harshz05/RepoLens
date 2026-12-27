@@ -14,7 +14,7 @@ from packages.db.session import get_async_session
 from services.worker.ingestion_worker import validate_github_url
 
 router = APIRouter(prefix="/repositories", tags=["Change impact"])
-ALGORITHM_VERSION = 2
+ALGORITHM_VERSION = 3
 
 
 @router.get("/{repository_id}/impact/snapshots", response_model=list[SnapshotRef])

@@ -611,6 +611,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — The graph shows direct consumers before distant ones. A high score prioritizes review and cannot establish defect likelihood.
 - **Reconsider when** — Measured graph coverage warrants typed resolution or reviewers need multiple competing paths per candidate.
 - **Interview explanation** — “A reverse breadth-first walk finds the nearest recorded consumers. I traverse both snapshots separately, label file-level evidence explicitly, and expose the call sites behind each priority.”
+- **Release verification** — The comparison flags report truncation when blob or line budgets omit file detail. Traversal checks for a recorded unvisited consumer beyond the last level, so a path ending exactly at the limit only triggers the depth warning when evidence was left out.
 
 ### ADR-035: Ground Impact Chat in Saved Report Evidence
 
@@ -625,6 +626,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — Offline and provider-assisted answers share the same source-navigation contract and can link to old and new snapshots.
 - **Reconsider when** — Reviews routinely need multiple explicit paths per question, durable discussion history, or stronger checks that each claim follows from its citations.
 - **Interview explanation** — “The model explains evidence selected from an existing report. The server verifies each location before calling the provider and resolves the returned IDs back to the exact snapshot and source lines. If that check fails, the UI receives a summary built directly from the report.”
+- **Release verification** — For a path-focused answer, fallback Git ranges must belong to one of the path roots in the same snapshot. A pure rename can have indexed definition and dependency citations without an edited line. The summary labels its file-level evidence explicitly.
 
 ---
 

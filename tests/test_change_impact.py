@@ -7,7 +7,7 @@ import pytest
 
 from apps.api.app.api.v1 import impact
 from apps.api.app.main import app
-from packages.code_intel.impact.git_diff import MAX_FILES
+from packages.code_intel.impact.git_diff import MAX_FILE_BYTES, MAX_FILES, MAX_LINES
 from packages.db.models import AnalysisRun, Repository, RepositoryVersion
 from packages.db.session import AsyncSessionLocal, init_db
 from packages.code_intel.rag.service import CodebaseRAGService
@@ -40,6 +40,20 @@ def two_commits(tmp_path):
         "from routes import endpoint\n\ndef dashboard():\n    return endpoint()\n",
         encoding="utf-8",
     )
+    for module, consumer, dependency, callee in (
+        ("stage_one", "first_consumer", "facade", "dashboard"),
+        ("stage_two", "second_consumer", "stage_one", "first_consumer"),
+        ("stage_three", "beyond_depth", "stage_two", "second_consumer"),
+    ):
+        (tmp_path / f"{module}.py").write_text(
+            f"from {dependency} import {callee}\n\ndef {consumer}():\n    return {callee}()\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "old_module.py").write_text("def renamed_dependency():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "uses_old_module.py").write_text(
+        "from old_module import renamed_dependency\n\ndef rename_consumer():\n    return renamed_dependency()\n",
+        encoding="utf-8",
+    )
     (tmp_path / "old notes.md").write_text("notes\n", encoding="utf-8")
     (tmp_path / "asset.bin").write_bytes(b"\x00old")
     git(tmp_path, "add", ".")
@@ -51,6 +65,7 @@ def two_commits(tmp_path):
     )
     (tmp_path / "retired.py").unlink()
     git(tmp_path, "mv", "old notes.md", "new notes.md")
+    git(tmp_path, "mv", "old_module.py", "new_module.py")
     (tmp_path / "about.md").write_text("new document\n", encoding="utf-8")
     (tmp_path / "asset.bin").write_bytes(b"\x00new")
     git(tmp_path, "add", ".")
@@ -96,7 +111,7 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
         assert response.status_code == 200, response.text
         report = response.json()
         assert (report["base"]["commit_hash"], report["target"]["commit_hash"]) == (base_sha, target_sha)
-        assert report["file_counts"] == {"added": 1, "deleted": 1, "modified": 3, "renamed": 1}
+        assert report["file_counts"] == {"added": 1, "deleted": 1, "modified": 3, "renamed": 2}
         by_path = {item["new_path"] or item["old_path"]: item for item in report["files"]}
         assert by_path["new notes.md"]["old_path"] == "old notes.md"
         assert by_path["new notes.md"]["similarity"] == 100
@@ -119,6 +134,9 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
         assert dashboard["distance"] == 2
         assert [step["caller"]["name"] for step in dashboard["path"]] == ["endpoint", "dashboard"]
         assert dashboard["risk"] < targets["target", "endpoint"]["risk"]
+        assert targets["target", "second_consumer"]["distance"] == report["max_depth"]
+        assert ("target", "beyond_depth") not in targets
+        assert report["truncated"] and any("depth budget" in note for note in report["notes"])
         assert len(report["impacts"]) == len(targets)
         assert (await client.post(f"{base_url}/impact", json=request)).json()["id"] == report["id"]
         old_path = targets["base", "endpoint"]
@@ -159,6 +177,18 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
         assert grounded["generated_by"] == "gemini"
         assert [item["evidence_id"] for item in grounded["citations"]] == ["E1", "E2"]
         assert {item["version_id"] for item in grounded["citations"]} == {base_id}
+
+        monkeypatch.setattr(CodebaseRAGService, "_generate_llm_response", invalid_model_answer)
+        renamed = targets["base", "rename_consumer"]
+        assert renamed["basis"] == "file"
+        assert renamed["root"]["source"]["file_path"] == "old_module.py"
+        rename_answer = (await client.post(explain_url, json={
+            "message": "What depends on the renamed file?",
+            "symbol_id": renamed["symbol"]["id"],
+        })).json()
+        assert rename_answer["generated_by"] == "evidence_summary"
+        assert "module level" in rename_answer["response"]
+        assert {item["kind"] for item in rename_answer["citations"]} == {"definition", "dependency"}
 
         foreign_report = await client.post(
             f"/api/v1/repositories/{other.id}/impact/{report['id']}/explain", json=explanation_request,
@@ -205,3 +235,17 @@ async def test_large_diff_keeps_totals_and_marks_unindexed_ranges(tmp_path, monk
     assert indexed["new_path"] == "a-indexed.fixture"
     assert not indexed["symbols"] and indexed["hunks"][0]["target_indexed"]
     assert all(not file["symbols"] and not file["hunks"][0]["target_indexed"] for file in excluded)
+
+    (tmp_path / "wide.fixture").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    (tmp_path / "tall.fixture").write_bytes(b"x\n" * (MAX_LINES + 1))
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "oversized files")
+    final_id = await index_commit(repo.id, git(tmp_path, "rev-parse", "HEAD"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/api/v1/repositories/{repo.id}/impact", json={
+            "base_version_id": target_id, "target_version_id": final_id,
+        })
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["truncated"] and report["file_counts"] == {"added": 2}
+    assert all(not file["hunks"] and "comparison budget" in file["findings"][0] for file in report["files"])

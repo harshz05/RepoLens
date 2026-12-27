@@ -70,7 +70,11 @@ async def explain_report(
     ]
     if not candidates or not any(kind == "change" for kind, _, _ in candidates):
         query = set(TOKEN.findall(question.message.lower()))
-        ranked_hunks = sorted(all_hunks, key=lambda line: len(query & set(TOKEN.findall(line.file_path.lower()))),
+        root_files = {(item.root.source.version_id, item.root.source.file_path) for item in paths}
+        related_hunks = [
+            line for line in all_hunks if not paths or (line.version_id, line.file_path) in root_files
+        ]
+        ranked_hunks = sorted(related_hunks, key=lambda line: len(query & set(TOKEN.findall(line.file_path.lower()))),
                               reverse=True)
         candidates.extend(("change", "Git edit", line) for line in ranked_hunks[:4])
 
@@ -111,9 +115,10 @@ async def explain_report(
         refs = " ".join(dict.fromkeys(f"[{source.evidence_id}]" for source in [origin, *call_sites] if source))
         affected = _display(" → ".join([item.root.name, *(step.caller.name for step in item.path)]))
         distance = "direct" if item.distance == 1 else f"transitive ({item.distance} edges)"
+        basis = " The impact is inferred at module level." if item.basis == "file" else ""
         facts.append(
             f"{item.side.title()} snapshot: {affected} is a {distance} recorded consumer path. "
-            f"Review priority {item.risk}/100 reflects {', '.join(item.reasons[:2]).lower()}. {refs}"
+            f"Review priority {item.risk}/100 reflects {', '.join(item.reasons[:2]).lower()}.{basis} {refs}"
         )
     path_refs = set(REFERENCE.findall(" ".join(facts)))
     if not any(item.kind == "change" and item.evidence_id in path_refs for item in evidence.values()):

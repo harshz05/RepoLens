@@ -6,12 +6,14 @@ Windows 11, Python 3.12.4, Node 22.18.0, npm 11.6.4, Git 2.51.0 for Windows, Nex
 
 | Check | Command and environment | Result |
 | --- | --- | --- |
-| Backend regression | From the repo root, `python -u -B -m pytest -p no:cacheprovider -p asyncio -q` with `DATABASE_URL=sqlite+aiosqlite:///:memory:`, an empty `GEMINI_API_KEY`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. | 116 passed. |
+| Backend regression | From the repo root, `python -u -B -m pytest -p no:cacheprovider -p asyncio -q` with `DATABASE_URL=sqlite+aiosqlite:///:memory:`, an empty `GEMINI_API_KEY`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. | 116 passed in 44.15 seconds during release verification. |
 | Production build | From `apps/web`, `npm.cmd run build` with `NEXT_TELEMETRY_DISABLED=1`. | Passed. |
 | TypeScript | From `apps/web`, `node_modules\.bin\tsc.cmd --noEmit --incremental false`. | Passed. |
-| Browser regression | From `apps/web`, `npm.cmd run test:e2e -- --workers=2` with `PLAYWRIGHT_CHANNEL=chrome` and `NEXT_TELEMETRY_DISABLED=1`. | 8 passed in 19.6 seconds. |
+| Browser regression | From `apps/web`, `npm.cmd run test:e2e -- --workers=2` with `PLAYWRIGHT_CHANNEL=chrome` and `NEXT_TELEMETRY_DISABLED=1`. | 8 passed in 22.0 seconds during release verification. |
 
 The backend suite uses actual Git fixtures for additions, renames, binary edits, deletions, and a graph cycle. It checks direct and transitive callers, repository isolation, report reuse, historical graph links, and accepted and rejected model responses. A 127-file comparison preserves all file counts while returning details for 120 files. That fixture also distinguishes an indexed text file with no parser from Git ranges in an excluded directory.
+
+The release review added checks for an unvisited caller past the depth limit, file details omitted by the byte and line budgets, and a historical path to a pure rename. The rename answer cites its own definition and dependency, with no edit citation supplied by another file. The comparison algorithm version was advanced so repeated comparisons regenerate reports with the corrected truncation semantics.
 
 ## Live workflow
 
