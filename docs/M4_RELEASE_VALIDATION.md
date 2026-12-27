@@ -2,7 +2,7 @@
 
 ## Result
 
-The local SQLite release workflow passed with a real browser, FastAPI, Git, and the ingestion and audit workers. Hosted CI and live PostgreSQL validation remain open. M5 work has not started.
+The local SQLite release workflow passed with a real browser, FastAPI, Git, and the ingestion and audit workers. The first hosted run passed frontend checks and exposed a missing backend dependency in clean installations. Live PostgreSQL validation remains open. M5 work has not started.
 
 The implementation baseline was local commit `f63d4bf`, following `9a5ac76`, `c0dfeee`, and `0e14391`. The release checks found a graph viewport bug and were repeated against a fresh build containing the fix.
 
@@ -26,6 +26,7 @@ Windows 11, Python 3.12.4, Node 22.18.0, npm 11.6.4, Git 2.51.0 for Windows, Fas
 | Check | Command and environment | Result |
 | --- | --- | --- |
 | Backend regression | From the repo root, `python -u -B -m pytest -p no:cacheprovider -p asyncio -q` with `DATABASE_URL=sqlite+aiosqlite:///:memory:`, an empty `GEMINI_API_KEY`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. | 114 passed. |
+| Clean backend install | Installed `requirements.txt` in a fresh Windows virtual environment, then ran `python -m pytest -q` against disposable file-backed SQLite. | SQLAlchemy 2.1.10 and greenlet 3.5.6 installed. All 114 tests passed. |
 | Production build | From `apps/web`, `npm.cmd run build` with Next telemetry disabled. | Passed. |
 | TypeScript | From `apps/web`, `node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit --incremental false --pretty false`. | Passed. |
 | Browser regression | From `apps/web`, `npm.cmd run test:e2e -- --workers=2` with `PLAYWRIGHT_CHANNEL=chrome` and Next telemetry disabled. | Seven passed in 16.6 seconds against mocked API responses. |
@@ -36,6 +37,6 @@ Reproduction steps for the live suite are in the [development guide](DEVELOPMENT
 
 ## Open release gates
 
-- **Hosted GitHub Actions** — `git -c credential.helper= ls-remote --heads --tags origin` showed only `main` at `38bee9e`. An Actions runs query for the full local `f63d4bf` SHA returned zero runs. Push the verified tip to a branch and open a pull request, or push it to `main` under the normal repository policy. The workflow runs on pull requests and pushes to `main`.
-- **PostgreSQL migration** — The workspace uses SQLite. No PostgreSQL executable, running service, configured endpoint, or listener on loopback port 5432 was found. Run the startup upgrade on disposable PostgreSQL databases with both the legacy and fresh schemas, then verify row and reference preservation and repeated snapshot publication.
+- **Hosted GitHub Actions** — The [first run for `dd373ff`](https://github.com/harshz05/RepoLens/actions/runs/52087296798) passed frontend checks. Its backend job failed during pytest collection because the runner's clean install lacked `greenlet`. The dependency is now declared through `sqlalchemy[asyncio]` in `requirements.txt`.
+- **PostgreSQL migration** — The workspace uses SQLite. No Docker CLI or service, PostgreSQL executable, configured endpoint, or listener on loopback port 5432 was found. Run the startup upgrade on disposable PostgreSQL databases with both the legacy and fresh schemas, then verify row and reference preservation and repeated snapshot publication.
 - **Known limits** — This run exercised local deterministic embeddings and static audit output. It did not verify live Gemini. Progress recovery relies on persisted state and the current in-process worker and event broker. Full graph payloads are still loaded in the browser. Static edges and rule outputs require engineering review.
