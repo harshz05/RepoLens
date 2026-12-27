@@ -29,6 +29,11 @@ Follow the source links while studying each flow. The architecture document incl
 - **Flow and data** — `CodebaseRAGService.chat` retrieves chunks with one-hop graph summaries, fences repository text in the prompt, and calls Gemini or generates an offline template response. The citation validator looks up files and line ranges, and the service persists messages, retrieval metadata, and citations. [RAG service](../packages/code_intel/rag/service.py) · [Graph context](../packages/code_intel/retrieval/context_expansion.py) · [Prompt builder](../packages/code_intel/rag/prompt_builder.py) · [Citation validator](../packages/code_intel/rag/citation_validator.py)
 - **Trade-off and interview question** — What can a validated citation prove today? It can identify an indexed file and a normalized line range. Whether the cited code supports a particular claim requires additional validation. The current service can also attach retrieval citations when no generated citation validates.
 
+### Repository chat lifecycle
+
+- **Flow and data** — The workspace keys the chat component by repository ID, so a repository switch resets its transcript, draft, and session ID. Unmounting cancels the browser request. Within one repository, a session-specific 404 clears the stale ID and retries the same message once with no session ID. An unrelated failure or a failed retry stays visible. [Workspace](../apps/web/app/page.tsx) · [Chat UI](../apps/web/components/ChatAssistant.tsx) · [Browser regressions](../apps/web/tests/chat-sessions.spec.ts)
+- **Interview question** — Why is that retry safe? The backend checks repository membership before retrieval and persistence. A session-specific rejection means the original message was not processed. A network or provider failure carries no such guarantee, so the client surfaces the error.
+
 ## M4 · Security, quality, and reviewable evidence
 
 ### Audit pipeline and graph reachability

@@ -575,6 +575,7 @@ export default function CommandCenter() {
               /* TAB 2: Grounded Gemini RAG Chat Cockpit */
               <div className="h-[750px]">
                 <ChatAssistant
+                  key={selectedRepo.id}
                   repositoryId={selectedRepo.id}
                   repositoryName={`${selectedRepo.owner}/${selectedRepo.name}`}
                   embeddingModel={selectedRepo.embedding_model || "models/gemini-embedding-2"}

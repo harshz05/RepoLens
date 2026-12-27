@@ -61,6 +61,16 @@ pytest tests/
 
 Some tests build a throwaway local git repository, so `git` must be installed and `user.name` / `user.email` configured (CI sets these automatically).
 
+Run the chat browser regressions from `apps/web`. The tests start the production build and mock the API in the browser, so they run without FastAPI or Gemini.
+
+```bash
+npx playwright install chromium
+npm run build
+npm run test:e2e
+```
+
+Set `PLAYWRIGHT_CHANNEL=chrome` in your shell to use an installed Chrome browser.
+
 ## 6. Configuration Notes
 
 - `CORS_ORIGINS` — comma-separated list of allowed frontend origins (default `http://localhost:3000,http://127.0.0.1:3000`). Add your deployed frontend URL here.

@@ -2,6 +2,10 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Repository chat sessions
+
+- Start with a clean chat when switching repositories. Retry a rejected stale session once with a fresh session and display other API failures.
+
 ## M4 — Snapshot and resource scoping
 
 - Read indexed data and dispatch audits against completed snapshots. Show ingestion progress separately in repository detail.

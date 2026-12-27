@@ -79,37 +79,54 @@ export default function ChatAssistant({
   const [isLoading, setIsLoading] = useState(false);
   const [expandedSourcesMsgId, setExpandedSourcesMsgId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const activeRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isLoading]);
 
+  useEffect(() => () => activeRequest.current?.abort(), []);
+
   const handleSendMessage = async (queryText?: string) => {
-    const textToSend = queryText || inputQuery;
-    if (!textToSend.trim() || isLoading) return;
+    const message = (queryText || inputQuery).trim();
+    if (!message || activeRequest.current) return;
+    const request = new AbortController();
+    activeRequest.current = request;
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       role: "user",
-      content: textToSend.trim(),
+      content: message,
     };
 
     setMessages((prev) => [...prev, userMsg]);
     if (!queryText) setInputQuery("");
     setIsLoading(true);
 
-    try {
-      const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/chat`, {
+    const send = (id: string | null) =>
+      fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: textToSend.trim(),
-          session_id: sessionId,
-        }),
+        body: JSON.stringify({ message, session_id: id }),
+        signal: request.signal,
       });
 
+    try {
+      let res = await send(sessionId);
+      let error = res.ok ? null : await res.json().catch(() => null);
+
+      // This rejection happens before the backend processes the message.
+      if (sessionId && res.status === 404 && error?.detail === "Chat session not found") {
+        if (request.signal.aborted) return;
+        setSessionId(null);
+        res = await send(null);
+        error = res.ok ? null : await res.json().catch(() => null);
+      }
+
+      if (request.signal.aborted) return;
       if (res.ok) {
         const data = await res.json();
+        if (request.signal.aborted) return;
         setSessionId(data.session_id);
         const assistantMsg: ChatMessage = {
           id: data.message_id,
@@ -120,17 +137,20 @@ export default function ChatAssistant({
         };
         setMessages((prev) => [...prev, assistantMsg]);
       } else {
-        const errData = await res.json().catch(() => ({}));
+        const detail = typeof error?.detail === "string"
+          ? error.detail
+          : res.statusText || `HTTP ${res.status}`;
         setMessages((prev) => [
           ...prev,
           {
             id: `err-${Date.now()}`,
             role: "assistant",
-            content: `⚠️ **Error generating grounded response:** ${errData.detail || res.statusText}`,
+            content: `⚠️ **Error generating grounded response:** ${detail}`,
           },
         ]);
       }
     } catch (err: any) {
+      if (request.signal.aborted) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -140,7 +160,8 @@ export default function ChatAssistant({
         },
       ]);
     } finally {
-      setIsLoading(false);
+      activeRequest.current = null;
+      if (!request.signal.aborted) setIsLoading(false);
     }
   };
 
@@ -182,6 +203,7 @@ export default function ChatAssistant({
               },
             ]);
           }}
+          disabled={isLoading}
           className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-400 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg transition"
           title="Start New Session"
         >
