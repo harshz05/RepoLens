@@ -471,4 +471,5 @@ class TypeScriptTreeSitterParser(BaseLanguageParser):
             calls=calls,
             imports=imports,
             framework_metadata=framework_meta,
+            has_syntax_errors=root.has_error,
         )

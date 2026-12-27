@@ -1,6 +1,5 @@
 import json
 import logging
-import asyncio
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +28,7 @@ from packages.code_intel.quality.metrics import CodeMetricsAnalyzer, QualityFind
 from packages.code_intel.quality.coupling import CouplingAnalyzer
 from packages.code_intel.audit.health_score import HealthScoreCalculator
 from packages.code_intel.audit.ai_advisor import AIAuditAdvisor
-from services.worker.ingestion_worker import EventBroker
+from services.worker.ingestion_worker import EventBroker, run_progress
 
 logger = logging.getLogger(__name__)
 
@@ -59,19 +58,12 @@ async def emit_audit_progress(
     audit_run.step_details = details
     await session.commit()
 
-    event_payload = {
-        "audit_run_id": audit_run.id,
-        "step": step,
-        "progress": progress,
-        "details": details,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-    EventBroker.publish(audit_run.id, event_payload)
+    EventBroker.publish(audit_run.id, run_progress(audit_run, "audit_run_id"))
 
 async def run_audit_pipeline(
     audit_run_id: str,
     session: AsyncSession,
-    enable_ai_review: bool = True,
+    enable_ai_review: bool = False,
 ) -> None:
     """
     Main asynchronous repository security and code quality audit pipeline.
@@ -181,6 +173,8 @@ async def run_audit_pipeline(
         # Source is loaded in batches from file_contents (original text, exact line numbers).
         files_scanned = 0
         files_missing_source = 0
+        files_with_ast = 0
+        files_with_parse_errors = 0
 
         for batch_start in range(0, len(files), FILE_BATCH_SIZE):
             batch = files[batch_start:batch_start + FILE_BATCH_SIZE]
@@ -199,6 +193,10 @@ async def run_audit_pipeline(
 
                 # Re-parse the original source: gives rules real call references + symbol metadata
                 parsed_ctx = parser_registry.parse_file(code_bytes, f.path)
+                if parsed_ctx is not None:
+                    files_with_ast += 1
+                    if parsed_ctx.has_syntax_errors:
+                        files_with_parse_errors += 1
                 f_symbols = symbols_by_path.get(f.path, [])
                 f_ctx = ExtractedFileContext(
                     file_path=f.path,
@@ -254,8 +252,20 @@ async def run_audit_pipeline(
                             )
                         )
 
+        coverage = {
+            "files_total": len(files),
+            "files_scanned": files_scanned,
+            "files_missing_source": files_missing_source,
+            "files_with_ast": files_with_ast,
+            "files_with_parse_errors": files_with_parse_errors,
+            "security_rule_errors": len(rule_errors),
+            "scan_complete": files_missing_source == 0 and files_with_parse_errors == 0 and not rule_errors,
+            "ai_review_requested": enable_ai_review,
+        }
         if files_scanned == 0:
             audit_run.status = "FAILED"
+            audit_run.completed_at = datetime.now(timezone.utc)
+            audit_run.summary_metrics_json = json.dumps(coverage)
             audit_run.error_log = (
                 "No stored source found for this repository version. "
                 "Re-ingest the repository so original file contents are persisted."
@@ -326,14 +336,18 @@ async def run_audit_pipeline(
             circular_cycles_count=len(circular_cycles),
         )
 
-        audit_run.health_score = health_matrix.overall_health
-        audit_run.security_score = health_matrix.security_score
-        audit_run.maintainability_score = health_matrix.maintainability_score
-        audit_run.complexity_score = health_matrix.complexity_score
-        audit_run.coupling_score = health_matrix.coupling_score
-        audit_run.architecture_score = health_matrix.architecture_score
-        summary = dict(health_matrix.dimensions_summary)
-        summary["security_rule_errors"] = len(rule_errors)
+        if coverage["scan_complete"]:
+            audit_run.health_score = health_matrix.overall_health
+            audit_run.security_score = health_matrix.security_score
+            audit_run.maintainability_score = health_matrix.maintainability_score
+            audit_run.complexity_score = health_matrix.complexity_score
+            audit_run.coupling_score = health_matrix.coupling_score
+            audit_run.architecture_score = health_matrix.architecture_score
+        summary = {
+            **health_matrix.dimensions_summary,
+            **coverage,
+            "ai_reviewed_findings": sum(finding.is_ai_assisted for finding in enriched_security_findings),
+        }
         if rule_errors:
             summary["security_rule_error_samples"] = rule_errors[:5]
         audit_run.summary_metrics_json = json.dumps(summary)
@@ -382,7 +396,7 @@ async def run_audit_pipeline(
                 description=qf.description,
                 severity=qf.severity,
                 confidence=qf.confidence,
-                detection_source="AST_ANALYSIS",
+                detection_source=qf.detection_source,
                 value=qf.value,
                 threshold=qf.threshold,
                 start_line=qf.start_line,
@@ -394,17 +408,19 @@ async def run_audit_pipeline(
 
         audit_run.status = "COMPLETED"
         audit_run.completed_at = datetime.now(timezone.utc)
-        await session.commit()
-
+        outcome = f"Health Score {audit_run.health_score}/100" if coverage["scan_complete"] else "Incomplete coverage"
         await emit_audit_progress(
             session,
             audit_run,
             "COMPLETED",
             100.0,
-            f"Audit completed successfully: Health Score {health_matrix.overall_health}/100 ({len(enriched_security_findings)} security, {len(quality_findings)} quality findings)",
+            f"Audit completed: {outcome} ({len(enriched_security_findings)} security, {len(quality_findings)} quality findings)",
         )
 
     except Exception as exc:
+        await session.rollback()
+        audit_run = await session.get(AuditRun, audit_run_id)
         audit_run.status = "FAILED"
+        audit_run.completed_at = datetime.now(timezone.utc)
         audit_run.error_log = str(exc)
         await emit_audit_progress(session, audit_run, "FAILED", 0.0, f"Audit error: {str(exc)}")

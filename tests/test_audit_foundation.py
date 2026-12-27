@@ -9,6 +9,7 @@ Covers:
   * audit fails clearly for versions ingested without stored source
 """
 import subprocess
+import json
 import tempfile
 import shutil
 import uuid
@@ -36,6 +37,7 @@ from packages.db.snapshots import latest_completed_snapshot
 from apps.api.app.main import app
 from services.worker.ingestion_worker import run_ingestion_pipeline
 from services.worker.audit_worker import run_audit_pipeline
+from packages.code_intel.security.registry import security_registry
 
 
 # ---------------------------------------------------------------- route utils
@@ -219,6 +221,10 @@ async def test_audit_uses_original_source_line_numbers(local_git_repo):
     reachable = [f for f in findings if f.graph_reachability_path]
     assert reachable, "expected at least one finding reachable from an API entrypoint"
     assert any("run_cmd" in f.graph_reachability_path for f in reachable)
+    subprocess_finding = next(f for f in findings if f.rule_id == "SEC-003")
+    assert subprocess_finding.detection_source == "STATIC_RULE"
+    assert subprocess_finding.graph_reachability_path
+    assert not subprocess_finding.is_ai_assisted
 
     # SEC-010: route metadata now survives persistence, so the unprotected admin route is flagged
     assert any(f.rule_id == "SEC-010" for f in findings)
@@ -240,6 +246,46 @@ async def test_audit_fails_clearly_without_stored_source(local_git_repo):
         audit = (await session.execute(select(AuditRun).where(AuditRun.id == audit_id))).scalar_one()
     assert audit.status == "FAILED"
     assert "Re-ingest" in (audit.error_log or "")
+
+
+@pytest.mark.parametrize("failure", ["missing_source", "rule_error", "syntax_error"])
+async def test_incomplete_audits_keep_findings_without_claiming_a_health_score(local_git_repo, monkeypatch, failure):
+    if failure == "syntax_error":
+        (local_git_repo / "invalid.py").write_text("def incomplete(\n", encoding="utf-8")
+        _git(["add", "invalid.py"], local_git_repo)
+        _git(["commit", "-m", "Add invalid syntax fixture"], local_git_repo)
+    version_id = await _ingest(local_git_repo)
+    if failure == "missing_source":
+        async with AsyncSessionLocal() as session:
+            session.add(File(repository_version_id=version_id, path="legacy.py", language="python",
+                             line_count=1, byte_size=1, sha256_hash="legacy"))
+            await session.commit()
+    elif failure == "rule_error":
+        scan_file = security_registry.scan_file
+
+        def scan_with_error(*args, errors, **kwargs):
+            errors.append({"rule_id": "test-rule", "file_path": kwargs["file_path"], "error": "fixture failure"})
+            return scan_file(*args, errors=errors, **kwargs)
+
+        monkeypatch.setattr(security_registry, "scan_file", scan_with_error)
+
+    audit_id = await _audit(version_id)
+    async with AsyncSessionLocal() as session:
+        audit = await session.get(AuditRun, audit_id)
+        coverage = json.loads(audit.summary_metrics_json)
+        assert audit.status == "COMPLETED"
+        assert audit.health_score is None
+        assert coverage["scan_complete"] is False
+        assert coverage["files_scanned"] == coverage["files_with_ast"] == (2 if failure == "syntax_error" else 1)
+        assert coverage["files_missing_source"] == (1 if failure == "missing_source" else 0)
+        assert coverage["security_rule_errors"] == (1 if failure == "rule_error" else 0)
+        assert coverage["files_with_parse_errors"] == (1 if failure == "syntax_error" else 0)
+        assert len(audit.security_findings) > 0
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/api/v1/repositories/audit/events/{audit_id}")
+        assert response.status_code == 200
+        assert '"step": "COMPLETED"' in response.text
 
 
 async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publication(local_git_repo):

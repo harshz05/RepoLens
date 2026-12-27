@@ -44,6 +44,7 @@ class ExtractedFileContext:
     calls: List[RawCallReference] = field(default_factory=list)
     imports: List[RawImportReference] = field(default_factory=list)
     framework_metadata: Dict[str, Any] = field(default_factory=dict)
+    has_syntax_errors: bool = False
 
 @dataclass
 class ResolvedDependency:

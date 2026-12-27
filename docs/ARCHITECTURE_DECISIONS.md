@@ -44,6 +44,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-029: Publish Independent Repository Snapshots Atomically](#adr-029-publish-independent-repository-snapshots-atomically)
 - [ADR-030: Resolve JavaScript and TypeScript Calls Through Local Imports](#adr-030-resolve-javascript-and-typescript-calls-through-local-imports)
 - [ADR-031: Pin Source Navigation to the Producing Snapshot](#adr-031-pin-source-navigation-to-the-producing-snapshot)
+- [ADR-032: Report Audit Coverage and Evidence Provenance](#adr-032-report-audit-coverage-and-evidence-provenance)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -561,6 +562,23 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — A graph node, search result, citation, or audit finding can open its own source revision even after a new snapshot is published.
 - **When we should reconsider** — Revisit excerpt caching or precomputed line indexes if measured source browsing cost justifies them.
 - **Interview explanation** — “Every evidence link carries a snapshot ID and exact line coordinates. That keeps it reproducible as the repository changes, and it lets the server reject locations that do not belong to the requested snapshot.”
+
+---
+
+### ADR-032: Report Audit Coverage and Evidence Provenance
+
+- **Status** — Implemented in M4.
+- **Context and problem** — Partial scans previously produced ordinary health scores. Graph enrichment replaced the detector's source and increased severity. Offline remediation could be labeled AI-assisted, and dashboard filters only searched findings already loaded.
+- **Chosen solution** — Persist source coverage, syntax errors, and rule failures. Keep findings from partial scans and withhold health scores. Preserve detector provenance and store graph reachability as additional context. Require explicit opt-in for external remediation advice and filter findings in SQL before pagination.
+- **Why this approach was selected** — Developers need to distinguish what the audit scanned, what a detector observed, and what a graph or model added. Applying filters in the database gives the same result regardless of which page is visible.
+- **Alternatives considered** — Fail the entire audit after any missing file or rule error, or publish a score with an adjusted denominator.
+- **Why alternatives were rejected** — A total failure discards reviewable evidence. Adjusting the denominator would not account for which rules or files were missed and would make comparisons misleading.
+- **Implementation details** — `services/worker/audit_worker.py` records coverage and publishes findings. `packages/code_intel/security/graph_analyzer.py` attaches bounded call paths without relabeling the detector. `packages/code_intel/audit/ai_advisor.py` marks only returned Gemini advice. `apps/api/app/api/v1/repositories.py` scopes and filters findings before ordering and pagination. `apps/web/components/SecurityAuditDashboard.tsx` shows the audit outcome and fetches 25 results plus one to detect the next page.
+- **Trade-offs and limitations** — Graph reachability depends on resolved calls and recognized entrypoints. A complete scan means the configured rules ran over the available indexed source. It is not a guarantee that every language or vulnerability class was understood.
+- **Scalability implications** — Source is scanned in batches. SQL filters and stable ordering keep the dashboard response bounded, though deep offset pagination still requires the database to skip earlier matches.
+- **Consequences** — Incomplete runs remain reviewable, older runs without recorded coverage are identified, and optional guidance has independent provenance.
+- **When we should reconsider** — Revisit keyset pagination when measured high-offset queries warrant it. Change scoring only after coverage and rule-quality benchmarks support comparisons across repositories.
+- **Interview explanation** — “The audit records coverage alongside each run and keeps detector, graph, and model evidence distinguishable. A partial scan still gives developers findings they can inspect, while the UI withholds a score that would imply broader coverage.”
 
 ---
 

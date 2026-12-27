@@ -191,7 +191,7 @@ class ReindexResponse(BaseModel):
 # --- Milestone 4: Security & Quality Audit Schemas ---
 
 class AuditTriggerRequest(BaseModel):
-    enable_ai_review: bool = Field(default=True)
+    enable_ai_review: bool = Field(default=False)
 
 class AuditRunResponse(BaseModel):
     audit_run_id: str

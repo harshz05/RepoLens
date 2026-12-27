@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import type { SourceLocation } from "./SourceExcerpt";
 import {
   ShieldAlert,
@@ -25,6 +25,15 @@ import {
 } from "lucide-react";
 
 interface DimensionsSummary {
+  files_total?: number;
+  files_scanned?: number;
+  files_with_ast?: number;
+  files_with_parse_errors?: number;
+  files_missing_source?: number;
+  security_rule_errors?: number;
+  scan_complete?: boolean;
+  ai_review_requested?: boolean;
+  ai_reviewed_findings?: number;
   critical_security_findings?: number;
   high_security_findings?: number;
   medium_security_findings?: number;
@@ -106,6 +115,8 @@ interface SecurityAuditDashboardProps {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+const PAGE_SIZE = 25;
+
 export default function SecurityAuditDashboard({
   repositoryId,
   onNavigateToFile,
@@ -114,6 +125,13 @@ export default function SecurityAuditDashboard({
   const [securityFindings, setSecurityFindings] = useState<SecurityFinding[]>([]);
   const [qualityFindings, setQualityFindings] = useState<QualityFinding[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingFindings, setLoadingFindings] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [findingsError, setFindingsError] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
+  const [hasNextPage, setHasNextPage] = useState(false);
+  const [enableAiReview, setEnableAiReview] = useState(false);
+  const stream = useRef<EventSource | null>(null);
   const [isAuditing, setIsAuditing] = useState(false);
   const [auditProgress, setAuditProgress] = useState<{ step: string; progress: number; details: string } | null>(null);
 
@@ -129,61 +147,93 @@ export default function SecurityAuditDashboard({
   const [selectedSecurityFinding, setSelectedSecurityFinding] = useState<SecurityFinding | null>(null);
   const [selectedQualityFinding, setSelectedQualityFinding] = useState<QualityFinding | null>(null);
 
-  // Fetch Latest Audit
-  const fetchAuditData = useCallback(async () => {
+  const fetchAuditData = useCallback(async (auditId?: string) => {
+    setLoading(true);
+    setAuditError(null);
+    setSelectedSecurityFinding(null);
+    setSelectedQualityFinding(null);
     try {
-      setLoading(true);
-      setSelectedSecurityFinding(null);
-      setSelectedQualityFinding(null);
-      const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/audit/latest`);
-      if (res.ok) {
-        const auditData: AuditSummary = await res.json();
-        setAudit(auditData);
-
-        // Fetch findings
-        const [secRes, qualRes] = await Promise.all([
-          fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/security/findings?audit_id=${auditData.id}&limit=100`),
-          fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/quality/findings?audit_id=${auditData.id}&limit=100`),
-        ]);
-
-        if (secRes.ok) {
-          const secData = await secRes.json();
-          setSecurityFindings(secData);
-        }
-        if (qualRes.ok) {
-          const qualData = await qualRes.json();
-          setQualityFindings(qualData);
-        }
-      } else {
+      const response = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/audit/${auditId ?? "latest"}`);
+      const data = await response.json();
+      if (response.ok) {
+        setPage(0);
+        setAudit(data);
+      } else if (!auditId && response.status === 404 && [
+        "No audit runs found for this repository", "No analyzed repository version found",
+      ].includes(data.detail)) {
         setAudit(null);
-        setSecurityFindings([]);
-        setQualityFindings([]);
+      } else {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Could not load the audit.");
       }
-    } catch (err) {
-      console.error("Failed to fetch audit data:", err);
+    } catch (failure) {
+      setAudit(null);
+      setAuditError(failure instanceof Error ? failure.message : "Could not load the audit.");
     } finally {
       setLoading(false);
     }
   }, [repositoryId]);
 
   useEffect(() => {
-    fetchAuditData();
+    void fetchAuditData();
+    return () => stream.current?.close();
   }, [fetchAuditData]);
+
+  useEffect(() => {
+    if (!audit || audit.status !== "COMPLETED") {
+      setLoadingFindings(false);
+      setFindingsError(null);
+      return;
+    }
+    const request = new AbortController();
+    const params = new URLSearchParams({
+      audit_id: audit.id, limit: String(PAGE_SIZE + 1), offset: String(page * PAGE_SIZE),
+    });
+    if (severityFilter !== "ALL") params.set("severity", severityFilter);
+    if (activeSubView === "security" && sourceFilter !== "ALL") params.set("detection_source", sourceFilter);
+    if (searchQuery.trim()) params.set("q", searchQuery.trim());
+
+    setLoadingFindings(true);
+    setFindingsError(null);
+    async function loadFindings() {
+      try {
+        const response = await fetch(
+          `${API_BASE}/api/v1/repositories/${repositoryId}/${activeSubView}/findings?${params}`,
+          { signal: request.signal },
+        );
+        if (!response.ok) throw new Error("Could not load findings for this page.");
+        const data = await response.json();
+        if (request.signal.aborted) return;
+        setHasNextPage(data.length > PAGE_SIZE);
+        if (activeSubView === "security") setSecurityFindings(data.slice(0, PAGE_SIZE));
+        else setQualityFindings(data.slice(0, PAGE_SIZE));
+      } catch (failure) {
+        if (!request.signal.aborted) {
+          setFindingsError(failure instanceof Error ? failure.message : "Could not load findings.");
+        }
+      } finally {
+        if (!request.signal.aborted) setLoadingFindings(false);
+      }
+    }
+    void loadFindings();
+    return () => request.abort();
+  }, [activeSubView, audit, page, repositoryId, searchQuery, severityFilter, sourceFilter]);
 
   // Trigger Audit
   const handleTriggerAudit = async () => {
     try {
       setIsAuditing(true);
+      setAuditError(null);
       setAuditProgress({ step: "QUEUED", progress: 5, details: "Dispatching audit job..." });
 
       const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/audit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enable_ai_review: true }),
+        body: JSON.stringify({ enable_ai_review: enableAiReview }),
       });
 
       if (!res.ok) {
-        throw new Error("Failed to trigger audit");
+        const data = await res.json().catch(() => null);
+        throw new Error(typeof data?.detail === "string" ? data.detail : "Failed to trigger audit.");
       }
 
       const data = await res.json();
@@ -191,6 +241,8 @@ export default function SecurityAuditDashboard({
 
       // Connect SSE
       const evtSource = new EventSource(`${API_BASE}/api/v1/repositories/audit/events/${auditRunId}`);
+      stream.current?.close();
+      stream.current = evtSource;
       evtSource.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
@@ -203,7 +255,7 @@ export default function SecurityAuditDashboard({
           if (msg.step === "COMPLETED" || msg.step === "FAILED") {
             evtSource.close();
             setIsAuditing(false);
-            fetchAuditData();
+            void fetchAuditData(auditRunId);
           }
         } catch {
           // ignore parsing error
@@ -211,12 +263,13 @@ export default function SecurityAuditDashboard({
       };
 
       evtSource.onerror = () => {
-        evtSource.close();
-        setIsAuditing(false);
-        fetchAuditData();
+        if (evtSource.readyState === EventSource.CLOSED) {
+          setIsAuditing(false);
+          void fetchAuditData(auditRunId);
+        }
       };
-    } catch (err) {
-      console.error("Audit error:", err);
+    } catch (failure) {
+      setAuditError(failure instanceof Error ? failure.message : "Failed to trigger audit.");
       setIsAuditing(false);
     }
   };
@@ -243,35 +296,7 @@ export default function SecurityAuditDashboard({
     return "text-rose-400";
   };
 
-  // Filter Security Findings
-  const filteredSecurityFindings = securityFindings.filter((f) => {
-    if (severityFilter !== "ALL" && f.severity !== severityFilter) return false;
-    if (sourceFilter !== "ALL" && f.detection_source !== sourceFilter) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        f.title.toLowerCase().includes(q) ||
-        f.rule_id.toLowerCase().includes(q) ||
-        f.file_path.toLowerCase().includes(q) ||
-        f.category.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
-
-  // Filter Quality Findings
-  const filteredQualityFindings = qualityFindings.filter((f) => {
-    if (severityFilter !== "ALL" && f.severity !== severityFilter) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        f.title.toLowerCase().includes(q) ||
-        f.metric_name.toLowerCase().includes(q) ||
-        f.file_path.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const coverage = audit?.dimensions_summary;
 
   return (
     <div className="space-y-4">
@@ -286,16 +311,21 @@ export default function SecurityAuditDashboard({
               </h2>
               {audit?.status === "COMPLETED" && (
                 <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-electric-emerald/15 text-electric-emerald border border-electric-emerald/30">
-                  Audit Verified
+                  {coverage?.scan_complete === false ? "Incomplete coverage" : "Audit completed"}
                 </span>
               )}
             </div>
             <p className="text-xs text-gray-400 mt-1">
-              Deterministic static analysis, AST complexity inspection, call-graph reachability, and grounded Gemini advisory.
+              Static rules, AST metrics, and call-graph context.
             </p>
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-xs text-gray-300">
+              <input type="checkbox" checked={enableAiReview} disabled={isAuditing}
+                onChange={(event) => setEnableAiReview(event.target.checked)} />
+              Send redacted finding evidence to Gemini for advice
+            </label>
             <button
               onClick={handleTriggerAudit}
               disabled={isAuditing}
@@ -329,8 +359,27 @@ export default function SecurityAuditDashboard({
           </div>
         )}
 
+        {auditError && <p role="alert" className="mt-3 text-sm text-electric-rose">{auditError}</p>}
+        {audit?.status === "FAILED" && (
+          <p role="alert" className="mt-3 text-sm text-electric-rose">{audit.error_log || "The audit failed."}</p>
+        )}
+        {coverage?.files_total !== undefined && (
+          <p className="mt-3 text-xs text-gray-300">
+            Scanned {coverage.files_scanned} of {coverage.files_total} files.
+            {" "}{coverage.files_with_ast} files parsed for AST analysis.
+            {" "}{coverage.files_with_parse_errors ?? 0} files with syntax errors.
+            {" "}{coverage.files_missing_source} missing source.
+            {" "}{coverage.security_rule_errors} rule errors.
+            {coverage.scan_complete === false && " Health scores are withheld for incomplete scans."}
+            {coverage.ai_review_requested && ` Gemini advice returned for ${coverage.ai_reviewed_findings ?? 0} findings.`}
+          </p>
+        )}
+        {audit?.status === "COMPLETED" && coverage?.files_total === undefined && (
+          <p className="mt-3 text-xs text-gray-400">Coverage was not recorded for this audit. Run a new audit to measure it.</p>
+        )}
+
         {/* 5-Dimension Health Metrics Cards */}
-        {audit?.status === "COMPLETED" && (
+        {audit?.status === "COMPLETED" && coverage?.scan_complete !== false && (
           <div className="mt-5 grid grid-cols-2 md:grid-cols-6 gap-2.5 pt-4 border-t border-obsidian-border">
             {/* Overall Health Card */}
             <div className="col-span-2 md:col-span-1 glass-card p-3 rounded-xl border border-obsidian-border bg-obsidian-base/60 text-center">
@@ -415,7 +464,7 @@ export default function SecurityAuditDashboard({
           {/* View Toggle */}
           <div className="flex items-center space-x-1 bg-obsidian-base p-1 rounded-xl border border-obsidian-border text-xs font-mono">
             <button
-              onClick={() => setActiveSubView("security")}
+              onClick={() => { setPage(0); setActiveSubView("security"); }}
               className={`px-3 py-1.5 rounded-lg flex items-center space-x-1.5 transition ${
                 activeSubView === "security"
                   ? "bg-electric-indigo text-white font-bold shadow-glow"
@@ -423,10 +472,10 @@ export default function SecurityAuditDashboard({
               }`}
             >
               <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
-              <span>Security Findings ({securityFindings.length})</span>
+              <span>Security Findings ({audit?.total_security_findings ?? 0})</span>
             </button>
             <button
-              onClick={() => setActiveSubView("quality")}
+              onClick={() => { setPage(0); setActiveSubView("quality"); }}
               className={`px-3 py-1.5 rounded-lg flex items-center space-x-1.5 transition ${
                 activeSubView === "quality"
                   ? "bg-electric-indigo text-white font-bold shadow-glow"
@@ -434,7 +483,7 @@ export default function SecurityAuditDashboard({
               }`}
             >
               <Code2 className="w-3.5 h-3.5 text-sky-400" />
-              <span>Code Quality ({qualityFindings.length})</span>
+              <span>Code Quality ({audit?.total_quality_findings ?? 0})</span>
             </button>
           </div>
 
@@ -445,7 +494,8 @@ export default function SecurityAuditDashboard({
               type="text"
               placeholder="Search findings, rule ID, path..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              maxLength={200}
+              onChange={(e) => { setPage(0); setSearchQuery(e.target.value); }}
               className="w-full pl-9 pr-3 py-1.5 bg-obsidian-base rounded-xl border border-obsidian-border text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:border-electric-indigo"
             />
           </div>
@@ -458,7 +508,7 @@ export default function SecurityAuditDashboard({
             </span>
             <select
               value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
+              onChange={(e) => { setPage(0); setSeverityFilter(e.target.value); }}
               className="bg-obsidian-base border border-obsidian-border rounded-lg px-2 py-1 text-xs text-gray-300 font-mono focus:outline-none"
             >
               <option value="ALL">All Severities</option>
@@ -472,7 +522,7 @@ export default function SecurityAuditDashboard({
             {activeSubView === "security" && (
               <select
                 value={sourceFilter}
-                onChange={(e) => setSourceFilter(e.target.value)}
+                onChange={(e) => { setPage(0); setSourceFilter(e.target.value); }}
                 className="bg-obsidian-base border border-obsidian-border rounded-lg px-2 py-1 text-xs text-gray-300 font-mono focus:outline-none"
               >
                 <option value="ALL">All Sources</option>
@@ -486,12 +536,14 @@ export default function SecurityAuditDashboard({
         </div>
 
         {/* Findings List View */}
-        {loading ? (
+        {loading || loadingFindings ? (
           <div className="text-center py-12">
             <RefreshCw className="w-6 h-6 animate-spin text-electric-indigo mx-auto mb-2" />
             <p className="text-xs text-gray-400 font-mono">Loading codebase intelligence findings...</p>
           </div>
-        ) : !audit ? (
+        ) : findingsError ? (
+          <p role="alert" className="text-sm text-electric-rose">{findingsError}</p>
+        ) : !audit && auditError ? null : !audit ? (
           <div className="text-center py-12 border border-dashed border-obsidian-border rounded-xl">
             <ShieldCheck className="w-10 h-10 text-gray-600 mx-auto mb-2" />
             <p className="text-sm font-bold text-gray-300 font-mono">No Audit Runs Yet</p>
@@ -499,15 +551,17 @@ export default function SecurityAuditDashboard({
               Click &quot;Run Security & Quality Audit&quot; above to initiate an automated deterministic and graph-aware analysis of this repository.
             </p>
           </div>
+        ) : audit.status !== "COMPLETED" ? (
+          <p className="text-sm text-gray-400">Findings are available when the audit completes.</p>
         ) : activeSubView === "security" ? (
           /* Security Findings Table */
           <div className="space-y-2">
-            {filteredSecurityFindings.length === 0 ? (
+            {securityFindings.length === 0 ? (
               <div className="text-center py-8 text-xs text-gray-400 font-mono">
                 No security findings matching current filters.
               </div>
             ) : (
-              filteredSecurityFindings.map((finding) => (
+              securityFindings.map((finding) => (
                 <div
                   key={finding.id}
                   onClick={() => setSelectedSecurityFinding(finding)}
@@ -557,7 +611,7 @@ export default function SecurityAuditDashboard({
                       {finding.graph_reachability_path && (
                         <span className="text-electric-amber flex items-center space-x-1">
                           <Activity className="w-3 h-3" />
-                          <span>Reachable from Entrypoint</span>
+                          <span>Static entrypoint path</span>
                         </span>
                       )}
                     </div>
@@ -571,12 +625,12 @@ export default function SecurityAuditDashboard({
         ) : (
           /* Quality Findings Table */
           <div className="space-y-2">
-            {filteredQualityFindings.length === 0 ? (
+            {qualityFindings.length === 0 ? (
               <div className="text-center py-8 text-xs text-gray-400 font-mono">
                 No quality findings matching current filters.
               </div>
             ) : (
-              filteredQualityFindings.map((finding) => (
+              qualityFindings.map((finding) => (
                 <div
                   key={finding.id}
                   onClick={() => setSelectedQualityFinding(finding)}
@@ -615,6 +669,7 @@ export default function SecurityAuditDashboard({
                         </span>
                       </span>
                       <span>Metric: {finding.metric_name}</span>
+                      <span>Source: {finding.detection_source}</span>
                       <span>Value: {finding.value}</span>
                       <span>Threshold: {finding.threshold}</span>
                     </div>
@@ -625,6 +680,15 @@ export default function SecurityAuditDashboard({
               ))
             )}
           </div>
+        )}
+        {audit?.status === "COMPLETED" && !loading && !loadingFindings && !findingsError && (page > 0 || hasNextPage) && (
+          <nav aria-label="Findings pages" className="flex items-center gap-3 text-xs text-gray-300">
+            <button type="button" className="rounded border border-obsidian-border px-2 py-1 disabled:opacity-40"
+              disabled={page === 0} onClick={() => setPage(page - 1)}>Previous page</button>
+            <span>Page {page + 1}</span>
+            <button type="button" className="rounded border border-obsidian-border px-2 py-1 disabled:opacity-40"
+              disabled={!hasNextPage} onClick={() => setPage(page + 1)}>Next page</button>
+          </nav>
         )}
       </div>
 

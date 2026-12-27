@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc, or_
+from sqlalchemy.orm import raiseload
+from sqlalchemy import select, func, desc, or_, case
 from sqlalchemy.exc import IntegrityError
 
 from packages.db.session import get_async_session, AsyncSessionLocal
@@ -29,7 +30,7 @@ from packages.db.models import (
     QualityFinding,
 )
 from services.worker.ingestion_worker import (
-    analysis_progress,
+    run_progress,
     validate_github_url,
     parse_repo_owner_name,
     run_ingestion_pipeline,
@@ -87,11 +88,22 @@ async def _repository_audit(db: AsyncSession, repository_id: str, audit_id: str)
         select(AuditRun)
         .join(RepositoryVersion)
         .where(AuditRun.id == audit_id, RepositoryVersion.repository_id == repository_id)
+        .options(raiseload("*"))
     )
     audit = await db.scalar(statement)
     if audit is None:
         raise HTTPException(status_code=404, detail="Audit run not found")
     return audit
+
+
+async def _latest_snapshot_audit(db: AsyncSession, version_id: str) -> AuditRun | None:
+    return await db.scalar(
+        select(AuditRun)
+        .where(AuditRun.repository_version_id == version_id)
+        .order_by(AuditRun.started_at.desc().nulls_first(), AuditRun.id)
+        .options(raiseload("*"))
+        .limit(1)
+    )
 
 
 @router.post("/ingest", response_model=IngestRepositoryResponse, status_code=status.HTTP_201_CREATED)
@@ -915,9 +927,15 @@ async def reindex_repository(
 @router.get("/events/{analysis_run_id}")
 async def stream_analysis_events(analysis_run_id: str):
     """SSE endpoint streaming live progress events for an analysis run."""
+    return await _stream_run_progress(AnalysisRun, analysis_run_id, "analysis_run_id")
+
+
+async def _stream_run_progress(
+    model: type[AnalysisRun] | type[AuditRun], run_id: str, id_key: str,
+) -> StreamingResponse:
     async with AsyncSessionLocal() as session:
-        if await session.get(AnalysisRun, analysis_run_id) is None:
-            raise HTTPException(status_code=404, detail="Analysis run not found")
+        if await session.get(model, run_id, options=[raiseload("*")]) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
 
     async def event_generator():
         queue: asyncio.Queue = asyncio.Queue()
@@ -925,13 +943,13 @@ async def stream_analysis_events(analysis_run_id: str):
         def listener(data: dict):
             queue.put_nowait(data)
 
-        EventBroker.subscribe(analysis_run_id, listener)
+        EventBroker.subscribe(run_id, listener)
         try:
             async with AsyncSessionLocal() as session:
-                run = await session.get(AnalysisRun, analysis_run_id)
+                run = await session.get(model, run_id, options=[raiseload("*")])
                 if run is None:
                     return
-                latest = analysis_progress(run)
+                latest = run_progress(run, id_key)
 
             yield f"data: {json.dumps(latest)}\n\n"
             if latest["step"] in ("COMPLETED", "FAILED"):
@@ -950,9 +968,9 @@ async def stream_analysis_events(analysis_run_id: str):
                 if data.get("step") in ("COMPLETED", "FAILED"):
                     break
         finally:
-            EventBroker.unsubscribe(analysis_run_id, listener)
+            EventBroker.unsubscribe(run_id, listener)
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 # --- Milestone 4 Endpoints: Security & Code Quality Audit ---
 
@@ -966,7 +984,7 @@ async def trigger_repository_audit(
     """
     Trigger an asynchronous security and code-quality audit against the latest repository version.
     """
-    enable_ai = payload.enable_ai_review if payload else True
+    enable_ai = payload.enable_ai_review if payload else False
 
     stmt = select(Repository).where(Repository.id == id)
     res = await db.execute(stmt)
@@ -1021,13 +1039,7 @@ async def get_latest_audit(
     if not latest_ver:
         raise HTTPException(status_code=404, detail="No analyzed repository version found")
 
-    audit_stmt = (
-        select(AuditRun)
-        .where(AuditRun.repository_version_id == latest_ver.id)
-        .order_by(desc(AuditRun.started_at))
-    )
-    audit_res = await db.execute(audit_stmt)
-    audit = audit_res.scalars().first()
+    audit = await _latest_snapshot_audit(db, latest_ver.id)
     if not audit:
         raise HTTPException(status_code=404, detail="No audit runs found for this repository")
 
@@ -1126,6 +1138,7 @@ async def list_security_findings(
     detection_source: Optional[str] = Query(None, description="Filter by detection source"),
     confidence_min: Optional[float] = Query(None, ge=0.0, le=1.0, description="Minimum confidence threshold"),
     file_path: Optional[str] = Query(None, description="Filter by file path"),
+    q: Optional[str] = Query(None, max_length=200, description="Search title, rule ID, path, or category"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_async_session),
@@ -1134,24 +1147,20 @@ async def list_security_findings(
     List security findings for a repository with filtering and pagination.
     """
     if audit_id is not None:
-        target_audit_id = (await _repository_audit(db, id, audit_id)).id
+        target_audit = await _repository_audit(db, id, audit_id)
     else:
         latest_ver = await latest_completed_snapshot(db, id)
         if not latest_ver:
             return []
 
-        audit_stmt = (
-            select(AuditRun)
-            .where(AuditRun.repository_version_id == latest_ver.id)
-            .order_by(desc(AuditRun.started_at))
-        )
-        audit_res = await db.execute(audit_stmt)
-        latest_audit = audit_res.scalars().first()
-        if not latest_audit:
+        target_audit = await _latest_snapshot_audit(db, latest_ver.id)
+        if not target_audit:
             return []
-        target_audit_id = latest_audit.id
 
-    query = select(SecurityFinding).where(SecurityFinding.audit_run_id == target_audit_id)
+    query = select(SecurityFinding).join(File).where(
+        SecurityFinding.audit_run_id == target_audit.id,
+        File.repository_version_id == target_audit.repository_version_id,
+    )
 
     if severity:
         query = query.where(SecurityFinding.severity == severity.upper())
@@ -1161,14 +1170,21 @@ async def list_security_findings(
         query = query.where(SecurityFinding.detection_source == detection_source.upper())
     if confidence_min is not None:
         query = query.where(SecurityFinding.confidence >= confidence_min)
+    if file_path:
+        query = query.where(File.path.contains(file_path, autoescape=True))
+    if q:
+        query = query.where(or_(
+            SecurityFinding.title.icontains(q, autoescape=True),
+            SecurityFinding.rule_id.icontains(q, autoescape=True),
+            File.path.icontains(q, autoescape=True),
+            SecurityFinding.category.icontains(q, autoescape=True),
+        ))
 
     query = query.order_by(
-        # Order by severity priority
-        desc(SecurityFinding.severity == "CRITICAL"),
-        desc(SecurityFinding.severity == "HIGH"),
-        desc(SecurityFinding.severity == "MEDIUM"),
+        case({"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}, value=SecurityFinding.severity, else_=4),
         desc(SecurityFinding.confidence),
         SecurityFinding.created_at,
+        SecurityFinding.id,
     ).offset(offset).limit(limit)
 
     res = await db.execute(query)
@@ -1177,9 +1193,6 @@ async def list_security_findings(
     results = []
     for f in findings:
         f_path = f.file.path if f.file else ""
-        if file_path and file_path not in f_path:
-            continue
-
         sym_name = f.symbol.name if f.symbol else None
 
         results.append(
@@ -1213,6 +1226,7 @@ async def list_quality_findings(
     metric_name: Optional[str] = Query(None, description="Filter by metric name"),
     severity: Optional[str] = Query(None, description="Filter by severity"),
     file_path: Optional[str] = Query(None, description="Filter by file path"),
+    q: Optional[str] = Query(None, max_length=200, description="Search title, rule ID, path, or metric"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_async_session),
@@ -1221,35 +1235,39 @@ async def list_quality_findings(
     List code quality findings for a repository with filtering and pagination.
     """
     if audit_id is not None:
-        target_audit_id = (await _repository_audit(db, id, audit_id)).id
+        target_audit = await _repository_audit(db, id, audit_id)
     else:
         latest_ver = await latest_completed_snapshot(db, id)
         if not latest_ver:
             return []
 
-        audit_stmt = (
-            select(AuditRun)
-            .where(AuditRun.repository_version_id == latest_ver.id)
-            .order_by(desc(AuditRun.started_at))
-        )
-        audit_res = await db.execute(audit_stmt)
-        latest_audit = audit_res.scalars().first()
-        if not latest_audit:
+        target_audit = await _latest_snapshot_audit(db, latest_ver.id)
+        if not target_audit:
             return []
-        target_audit_id = latest_audit.id
 
-    query = select(QualityFinding).where(QualityFinding.audit_run_id == target_audit_id)
+    query = select(QualityFinding).join(File).where(
+        QualityFinding.audit_run_id == target_audit.id,
+        File.repository_version_id == target_audit.repository_version_id,
+    )
 
     if metric_name:
         query = query.where(QualityFinding.metric_name == metric_name)
     if severity:
         query = query.where(QualityFinding.severity == severity.upper())
+    if file_path:
+        query = query.where(File.path.contains(file_path, autoescape=True))
+    if q:
+        query = query.where(or_(
+            QualityFinding.title.icontains(q, autoescape=True),
+            QualityFinding.rule_id.icontains(q, autoescape=True),
+            File.path.icontains(q, autoescape=True),
+            QualityFinding.metric_name.icontains(q, autoescape=True),
+        ))
 
     query = query.order_by(
-        desc(QualityFinding.severity == "CRITICAL"),
-        desc(QualityFinding.severity == "HIGH"),
-        desc(QualityFinding.severity == "MEDIUM"),
+        case({"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}, value=QualityFinding.severity, else_=4),
         desc(QualityFinding.value),
+        QualityFinding.id,
     ).offset(offset).limit(limit)
 
     res = await db.execute(query)
@@ -1258,9 +1276,6 @@ async def list_quality_findings(
     results = []
     for f in findings:
         f_path = f.file.path if f.file else ""
-        if file_path and file_path not in f_path:
-            continue
-
         sym_name = f.symbol.name if f.symbol else None
 
         results.append(
@@ -1289,22 +1304,5 @@ async def list_quality_findings(
 
 @router.get("/audit/events/{audit_run_id}")
 async def stream_audit_events(audit_run_id: str):
-    """SSE endpoint streaming live progress events for an audit run."""
-    async def event_generator():
-        queue: asyncio.Queue = asyncio.Queue()
-
-        def listener(data: dict):
-            queue.put_nowait(data)
-
-        EventBroker.subscribe(audit_run_id, listener)
-        try:
-            while True:
-                data = await queue.get()
-                yield f"data: {json.dumps(data)}\n\n"
-                if data.get("step") in ("COMPLETED", "FAILED"):
-                    break
-        finally:
-            EventBroker.unsubscribe(audit_run_id, listener)
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
+    """SSE endpoint streaming live and persisted progress for an audit run."""
+    return await _stream_run_progress(AuditRun, audit_run_id, "audit_run_id")

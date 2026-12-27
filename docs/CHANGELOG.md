@@ -2,6 +2,12 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Audit coverage and review
+
+- Report source coverage, syntax errors, and rule failures. Preserve findings from incomplete scans and withhold health scores.
+- Keep the original detector source alongside static graph context. Make Gemini advice opt-in and label it only when returned.
+- Filter and paginate findings in the API. Resume audit progress from persisted run state and add frontend build, type, and browser checks to CI.
+
 ## M4 — Indexed source navigation
 
 - Open exact indexed source from graph nodes, search results, chat citations, and audit findings. Source windows preserve physical line numbers and show the producing commit.

@@ -129,6 +129,7 @@ class CouplingAnalyzer:
                         end_line=sym.end_line,
                         recommendation="Introduce facade services or decouple responsibilities via dependency inversion.",
                         symbol_fqn=fqn,
+                        detection_source="GRAPH_ANALYSIS",
                     )
                 )
 
@@ -153,27 +154,36 @@ class CouplingAnalyzer:
                         end_line=sym.end_line,
                         recommendation="Verify whether this function is dead code or exposed via external public interfaces. If unused, remove to reduce maintenance overhead.",
                         symbol_fqn=fqn,
+                        detection_source="GRAPH_ANALYSIS",
                     )
                 )
 
         # 3. Circular Dependencies across files
         cycles = cls.detect_circular_dependencies(dependencies)
         for cycle in cycles:
-            cycle_str = " ➔ ".join(cycle) + f" ➔ {cycle[0]}"
+            members = set(cycle)
+            evidence_edge = min(
+                (dep for dep in dependencies
+                 if dep.file_path in members
+                 and dep.callee_fqn.split("::", 1)[0] in members
+                 and not dep.callee_fqn.startswith(f"{dep.file_path}::")),
+                key=lambda dep: (dep.file_path, dep.line_number, dep.callee_fqn),
+            )
             findings.append(
                 QualityFindingData(
                     rule_id="QUAL-006",
                     metric_name="circular_dependency",
                     title="Circular Module Dependency Detected",
-                    description=f"Circular dependency cycle detected across {len(cycle)} files: {cycle_str}",
+                    description=f"Mutually reachable files in the dependency graph: {', '.join(sorted(members))}.",
                     severity="HIGH",
                     confidence=0.95,
                     value=float(len(cycle)),
                     threshold=0.0,
-                    file_path=cycle[0],
-                    start_line=1,
-                    end_line=1,
+                    file_path=evidence_edge.file_path,
+                    start_line=evidence_edge.line_number,
+                    end_line=evidence_edge.line_number,
                     recommendation="Break the dependency cycle by extracting shared data types/interfaces into a lower-level module.",
+                    detection_source="GRAPH_ANALYSIS",
                 )
             )
 

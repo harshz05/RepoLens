@@ -1,6 +1,7 @@
+from collections import deque
 from typing import List, Dict, Set, Optional, Tuple
 from packages.code_intel.models import ExtractedSymbol, ResolvedDependency
-from packages.code_intel.security.models import RawSecurityFinding, FindingSeverity, DetectionSource
+from packages.code_intel.security.models import RawSecurityFinding
 
 class GraphSecurityAnalyzer:
     """
@@ -19,28 +20,16 @@ class GraphSecurityAnalyzer:
         self.dependencies = dependencies
         self.symbol_by_fqn: Dict[str, ExtractedSymbol] = {s.fully_qualified_name: s for s in symbols}
 
-        # Build forward adjacency list: caller -> list of callees
-        self.adjacency: Dict[str, List[str]] = {}
-        for dep in dependencies:
-            if dep.caller_fqn and dep.callee_fqn:
-                if dep.caller_fqn not in self.adjacency:
-                    self.adjacency[dep.caller_fqn] = []
-                self.adjacency[dep.caller_fqn].append(dep.callee_fqn)
-
         # Build reverse adjacency list: callee -> list of callers
-        self.reverse_adjacency: Dict[str, List[str]] = {}
+        self.reverse_adjacency: Dict[str, Set[str]] = {}
         for dep in dependencies:
-            if dep.caller_fqn and dep.callee_fqn:
-                if dep.callee_fqn not in self.reverse_adjacency:
-                    self.reverse_adjacency[dep.callee_fqn] = []
-                self.reverse_adjacency[dep.callee_fqn].append(dep.caller_fqn)
+            if dep.caller_fqn and dep.callee_fqn and dep.dependency_type in {"call", "method_call", "instantiates"}:
+                self.reverse_adjacency.setdefault(dep.callee_fqn, set()).add(dep.caller_fqn)
 
         # Identify entrypoints (API endpoints or top-level public functions)
         self.entrypoints: Set[str] = set()
         for sym in symbols:
-            if sym.kind == "api_endpoint":
-                self.entrypoints.add(sym.fully_qualified_name)
-            elif sym.metadata and ("route" in sym.metadata or "http_method" in sym.metadata):
+            if sym.kind == "api_endpoint" and "route" in sym.metadata and "http_method" in sym.metadata:
                 self.entrypoints.add(sym.fully_qualified_name)
 
     def find_entrypoint_paths_to_symbol(self, target_fqn: str) -> List[List[str]]:
@@ -56,15 +45,15 @@ class GraphSecurityAnalyzer:
             return [[target_fqn]]
 
         valid_paths: List[List[str]] = []
-        queue: List[Tuple[str, List[str]]] = [(target_fqn, [target_fqn])]
+        queue: deque[Tuple[str, List[str]]] = deque([(target_fqn, [target_fqn])])
         visited: Set[str] = {target_fqn}
 
         while queue:
-            curr_sym, path = queue.pop(0)
+            curr_sym, path = queue.popleft()
             if len(path) > self.MAX_TRAVERSAL_DEPTH:
                 continue
 
-            callers = self.reverse_adjacency.get(curr_sym, [])
+            callers = sorted(self.reverse_adjacency.get(curr_sym, set()))
             for caller in callers:
                 if caller in self.entrypoints:
                     full_path = [caller] + path
@@ -93,7 +82,7 @@ class GraphSecurityAnalyzer:
     ) -> List[RawSecurityFinding]:
         """
         Correlate static findings with call-graph reachability.
-        Elevates severity and annotates reachability paths when a sink is reachable from an API route.
+        Preserve the detector assessment and attach any statically resolved entrypoint path.
         """
         enriched: List[RawSecurityFinding] = []
 
@@ -114,27 +103,7 @@ class GraphSecurityAnalyzer:
             paths = self.find_entrypoint_paths_to_symbol(sym_fqn)
             if paths:
                 # Find shortest path
-                paths.sort(key=len)
-                best_path = paths[0]
-                entrypoint_name = best_path[0].split("::")[-1]
-                path_str = " ➔ ".join(p.split("::")[-1] for p in best_path)
-
-                # Elevate severity if applicable
-                elevated_sev = finding.severity
-                if finding.severity == FindingSeverity.MEDIUM:
-                    elevated_sev = FindingSeverity.HIGH
-                elif finding.severity == FindingSeverity.HIGH:
-                    elevated_sev = FindingSeverity.CRITICAL
-
-                # Compute confidence adjusted for distance
-                hop_count = len(best_path) - 1
-                adjusted_conf = max(0.60, round(finding.confidence * (0.95 ** hop_count), 2))
-
-                finding.severity = elevated_sev
-                finding.confidence = adjusted_conf
-                finding.detection_source = DetectionSource.GRAPH_ANALYSIS
-                finding.graph_reachability_path = path_str
-                finding.description += f" [Reachable from public entrypoint '{entrypoint_name}' via call path: {path_str}]"
+                finding.graph_reachability_path = " ➔ ".join(min(paths, key=len))
 
             enriched.append(finding)
 

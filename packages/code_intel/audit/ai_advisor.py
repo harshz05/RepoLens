@@ -1,9 +1,7 @@
 import os
-import json
 import httpx
-from typing import List, Dict, Any, Optional
-from packages.code_intel.security.models import RawSecurityFinding, FindingSeverity, DetectionSource
-from packages.code_intel.rag.prompt_builder import PromptBuilder
+from typing import List, Optional
+from packages.code_intel.security.models import RawSecurityFinding, FindingSeverity
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-1.5-pro")
@@ -11,19 +9,18 @@ GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-1.5-pro")
 class AIAuditAdvisor:
     """
     Synthesizes architectural context and tailored remediation advice for security findings.
-    Enforces XML/CDATA context fencing and validates against hallucinated files/symbols.
+    Supplies redacted evidence and optional graph context to the configured model.
     """
 
     @classmethod
     async def review_findings(
         cls,
         findings: List[RawSecurityFinding],
-        known_files: Optional[List[str]] = None,
     ) -> List[RawSecurityFinding]:
         """
         Enhances high-severity findings with grounded AI remediation and architectural explanation.
         """
-        if not findings:
+        if not GEMINI_API_KEY or not findings:
             return findings
 
         # Target critical and high severity findings for review
@@ -45,12 +42,7 @@ class AIAuditAdvisor:
 
     @classmethod
     async def _generate_remediation(cls, finding: RawSecurityFinding) -> Optional[str]:
-        """Generate targeted remediation advice via Gemini or deterministic expert rule."""
-        if not GEMINI_API_KEY:
-            # Deterministic expert fallback when offline or in test environments
-            reach_note = f" Reachable via path: {finding.graph_reachability_path}." if finding.graph_reachability_path else ""
-            return f"[AI-Grounded Advisory] For {finding.rule_id} ({finding.category}): Isolate untrusted input parameters and apply strict defense-in-depth sanitization.{reach_note} Recommended fix: {finding.remediation}"
-
+        """Generate targeted remediation advice via Gemini."""
         system_instruction = (
             "You are RepoLens Security Advisor. You provide concise, production-ready remediation advice "
             "for detected codebase security vulnerabilities. Strictly focus on concrete code changes. "
@@ -93,7 +85,8 @@ class AIAuditAdvisor:
                         content_parts = candidates[0].get("content", {}).get("parts", [])
                         if content_parts:
                             ai_text = content_parts[0].get("text", "").strip()
-                            return f"[AI Remediation] {ai_text}"
+                            if ai_text:
+                                return ai_text
         except Exception:
             pass
 

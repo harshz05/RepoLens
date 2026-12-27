@@ -61,7 +61,7 @@ pytest tests/
 
 Some tests build a throwaway local git repository, so `git` must be installed and `user.name` / `user.email` configured (CI sets these automatically).
 
-Run the chat browser regressions from `apps/web`. The tests start the production build and mock the API in the browser, so they run without FastAPI or Gemini.
+Run the browser regressions from `apps/web`. The tests start the production build and mock the API in the browser, so they run without FastAPI or Gemini.
 
 ```bash
 npx playwright install chromium
@@ -79,7 +79,7 @@ Set `PLAYWRIGHT_CHANNEL=chrome` in your shell to use an installed Chrome browser
 
 ## 7. Continuous Integration
 
-`.github/workflows/ci.yml` runs `pytest` on every push to `main` and on pull requests.
+`.github/workflows/ci.yml` runs the backend suite on SQLite and runs the frontend production build, TypeScript check, and Chromium regressions on every push to `main` and on pull requests.
 
 ---
 *End of Development Guide*

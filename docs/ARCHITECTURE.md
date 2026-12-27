@@ -625,6 +625,8 @@ RepoLens uses a hybrid approach: deterministic static analysis (SAST) for absolu
 
 ### Audit Data Flow (as implemented)
 
+The matrix above describes design targets. The current audit runs deterministic rules and AST metrics, attaches static entrypoint paths, and optionally requests remediation advice from Gemini. See [ADR-032](ARCHITECTURE_DECISIONS.md#adr-032-report-audit-coverage-and-evidence-provenance) for coverage and evidence semantics.
+
 ```
 Ingestion:  git clone -> scan/filter -> tree-sitter parse -> persist files + file_contents + symbols(metadata_json)
                                                          -> dependencies -> chunks + embeddings
@@ -634,7 +636,7 @@ Audit:      load files (batches of 100) + file_contents
                (central redaction; crashed rules recorded in the audit summary)
             -> graph reachability enrichment (reverse BFS from api_endpoint symbols, depth <= 4)
             -> coupling / circular dependencies (Tarjan SCC)
-            -> optional AI remediation advice -> health score -> persist findings
+            -> optional AI remediation advice -> coverage and health scoring -> persist findings
 ```
 
 Source text lives in `file_contents` (1:1 with `files`) so audits operate on the exact original file; see ADR-023. Symbol metadata (decorators, `route`, `http_method`) is persisted as JSON on `symbols`; see ADR-024.

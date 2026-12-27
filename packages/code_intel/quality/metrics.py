@@ -20,6 +20,7 @@ class QualityFindingData:
     end_line: int
     recommendation: str
     symbol_fqn: Optional[str] = None
+    detection_source: str = "AST_ANALYSIS"
 
 class CodeMetricsAnalyzer:
     """
@@ -148,6 +149,7 @@ class CodeMetricsAnalyzer:
                     file_path=file_path,
                     start_line=1,
                     end_line=line_count,
+                    detection_source="STATIC_RULE",
                     recommendation="Decompose this file into cohesive, modular components adhering to Single Responsibility Principle.",
                 )
             )

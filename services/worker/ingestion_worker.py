@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 
 from packages.db.models import (
-    AnalysisRun, CodeChunk, Dependency, File, FileContent, Repository,
+    AnalysisRun, AuditRun, CodeChunk, Dependency, File, FileContent, Repository,
     RepositoryVersion, Symbol, generate_uuid_str,
 )
 from packages.code_intel.chunking.chunker import ASTAwareChunker
@@ -80,12 +80,12 @@ async def emit_progress(
     analysis_run.step_details = details
     await session.commit()
 
-    EventBroker.publish(analysis_run.id, analysis_progress(analysis_run))
+    EventBroker.publish(analysis_run.id, run_progress(analysis_run, "analysis_run_id"))
 
 
-def analysis_progress(run: AnalysisRun) -> dict:
+def run_progress(run: AnalysisRun | AuditRun, id_key: str) -> dict:
     return {
-        "analysis_run_id": run.id,
+        id_key: run.id,
         "step": run.current_step,
         "progress": run.progress_percentage,
         "details": run.step_details,
