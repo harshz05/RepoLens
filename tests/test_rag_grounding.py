@@ -93,7 +93,8 @@ async def test_citation_validator():
         # Simulated response containing valid citation and hallucinated citation
         llm_response = (
             "The token generation is handled in [services/token.py:12-28]. "
-            "Also see hallucinated [nonexistent/fake_file.py:5-10]."
+            "Also see hallucinated [nonexistent/fake_file.py:5-10], "
+            "an ambiguous basename [token.py:12-28], and an out-of-bounds line [services/token.py:51]."
         )
 
         verified = await CitationValidator.extract_and_validate(

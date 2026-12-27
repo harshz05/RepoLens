@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import type { SourceLocation } from "./SourceExcerpt";
 import {
   Sparkles,
   Send,
@@ -50,13 +51,14 @@ interface ChatMessage {
   content: string;
   citations?: Citation[];
   retrieved_chunks?: RetrievedChunk[];
+  versionId?: string;
 }
 
 interface ChatAssistantProps {
   repositoryId: string;
   repositoryName: string;
   embeddingModel?: string;
-  onSelectFile?: (filePath: string, line?: number) => void;
+  onSelectFile?: (location: SourceLocation) => void;
 }
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -134,6 +136,7 @@ export default function ChatAssistant({
           content: data.response,
           citations: data.citations,
           retrieved_chunks: data.retrieved_chunks,
+          versionId: data.version_id,
         };
         setMessages((prev) => [...prev, assistantMsg]);
       } else {
@@ -241,13 +244,17 @@ export default function ChatAssistant({
                 <div className="mt-3.5 pt-3 border-t border-white/5">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
                     <FileCode className="w-3.5 h-3.5 text-indigo-400" />
-                    Verified Citations & Sources:
+                    Source citations
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {msg.citations.map((cit, idx) => (
                       <button
                         key={idx}
-                        onClick={() => onSelectFile?.(cit.file_path, cit.start_line)}
+                        disabled={!msg.versionId || !onSelectFile}
+                        onClick={() => msg.versionId && onSelectFile?.({
+                          versionId: msg.versionId, filePath: cit.file_path,
+                          startLine: cit.start_line, endLine: cit.end_line,
+                        })}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 hover:text-white border border-indigo-500/20 text-xs font-mono transition"
                       >
                         <span>

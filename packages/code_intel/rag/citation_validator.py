@@ -1,12 +1,12 @@
 import re
-from typing import List, Tuple, Optional
+from typing import List, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from packages.db.models import File, Symbol
-from packages.code_intel.models import CitationRecord
+from packages.code_intel.models import CitationRecord, RankedChunk
 
-CITATION_REGEX = re.compile(r"\[([a-zA-Z0-9_\-\.\/\+]+):(\d+)(?:-(\d+))?\]")
+CITATION_REGEX = re.compile(r"\[([^\[\]:\r\n]+):([0-9]{1,9})(?:-([0-9]{1,9}))?\]")
 
 class CitationValidator:
     """
@@ -20,13 +20,17 @@ class CitationValidator:
         session: AsyncSession,
         repository_version_id: str,
         response_text: str,
+        retrieved_chunks: Sequence[RankedChunk] | None = None,
     ) -> List[CitationRecord]:
         matches = CITATION_REGEX.findall(response_text)
         if not matches:
             return []
 
-        # Fetch all files for this version
-        file_stmt = select(File).where(File.repository_version_id == repository_version_id)
+        paths = {path.removeprefix("./") for path, _, _ in matches}
+        file_stmt = select(File).where(
+            File.repository_version_id == repository_version_id,
+            File.path.in_(paths),
+        )
         file_res = await session.execute(file_stmt)
         files = file_res.scalars().all()
         file_path_map = {f.path: f for f in files}
@@ -38,24 +42,14 @@ class CitationValidator:
             start_line = int(start_str)
             end_line = int(end_str) if end_str else start_line
 
-            # Normalize path lookup (strip leading slashes or ./ prefixes)
-            normalized_path = file_path.lstrip("./").lstrip("/")
-            file_obj = file_path_map.get(normalized_path) or file_path_map.get(file_path)
-
-            if not file_obj:
-                # Also check suffix match (e.g. if LLM wrote auth.py instead of services/auth.py)
-                for f_p, f_o in file_path_map.items():
-                    if f_p.endswith(f"/{normalized_path}") or f_p.endswith(normalized_path):
-                        file_obj = f_o
-                        break
-
-            if not file_obj:
-                # Citation refers to non-existent file -> rejected
+            file_obj = file_path_map.get(file_path.removeprefix("./"))
+            if not file_obj or not 1 <= start_line <= end_line <= file_obj.line_count:
                 continue
-
-            # Bounds check
-            start_line = max(1, min(start_line, file_obj.line_count))
-            end_line = max(start_line, min(end_line, file_obj.line_count))
+            if retrieved_chunks is not None and not any(
+                chunk.file_id == file_obj.id and chunk.start_line <= start_line <= end_line <= chunk.end_line
+                for chunk in retrieved_chunks
+            ):
+                continue
 
             cit_key = (file_obj.id, start_line, end_line)
             if cit_key in seen_keys:

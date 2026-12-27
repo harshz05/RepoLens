@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import type { SourceLocation } from "./SourceExcerpt";
 import {
   Search,
   SlidersHorizontal,
@@ -36,7 +37,7 @@ interface SearchResultItem {
 interface CodeSearchProps {
   repositoryId: string;
   languages?: string[];
-  onSelectFile?: (filePath: string, line?: number) => void;
+  onSelectFile?: (location: SourceLocation) => void;
 }
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -51,6 +52,7 @@ export default function CodeSearch({
   const [selectedLanguage, setSelectedLanguage] = useState<string>("");
   const [selectedKind, setSelectedKind] = useState<string>("");
   const [results, setResults] = useState<SearchResultItem[]>([]);
+  const [versionId, setVersionId] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
 
@@ -76,6 +78,7 @@ export default function CodeSearch({
 
       if (res.ok) {
         const data = await res.json();
+        setVersionId(data.version_id ?? null);
         setResults(data.results || []);
       } else {
         setResults([]);
@@ -211,7 +214,10 @@ export default function CodeSearch({
                       {Math.round(item.score * 100)}% match
                     </span>
                     <button
-                      onClick={() => onSelectFile?.(item.file_path, item.start_line)}
+                      disabled={!versionId || !onSelectFile}
+                      onClick={() => versionId && onSelectFile?.({
+                        versionId, filePath: item.file_path, startLine: item.start_line, endLine: item.end_line,
+                      })}
                       className="p-1 rounded-md bg-white/5 hover:bg-indigo-600/30 text-slate-400 hover:text-white transition"
                       title="Inspect in Editor"
                     >

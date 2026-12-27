@@ -1,5 +1,6 @@
 import asyncio
 import json
+from io import StringIO
 from uuid import uuid4
 from typing import List, Dict, Optional
 from urllib.parse import urlsplit
@@ -16,6 +17,7 @@ from packages.db.models import (
     RepositoryVersion,
     AnalysisRun,
     File,
+    FileContent,
     Symbol,
     Dependency,
     CodeChunk,
@@ -51,6 +53,7 @@ from apps.api.app.schemas import (
     SearchRequest,
     SearchResponse,
     SearchResultItemSchema,
+    IndexedSourceSchema,
     GraphContextSchema,
     ChatRequest,
     ChatResponse,
@@ -261,6 +264,7 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
     latest_ver = await latest_completed_snapshot(db, repo.id)
 
     files_list = []
+    language_breakdown: dict[str, int] = {}
     total_symbols = 0
     total_dependencies = 0
     total_chunks = 0
@@ -296,6 +300,7 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
             total_chunks = chunk_res.scalar() or 0
 
         for f in files:
+            language_breakdown[f.language] = language_breakdown.get(f.language, 0) + 1
             sym_stmt = select(Symbol).where(Symbol.file_id == f.id)
             sym_res = await db.execute(sym_stmt)
             symbols = sym_res.scalars().all()
@@ -330,6 +335,7 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
         "name": repo.name,
         "default_branch": repo.default_branch,
         "created_at": repo.created_at,
+        "version_id": latest_ver.id if latest_ver else None,
         "total_files": len(files_list),
         "total_loc": sum(f["line_count"] for f in files_list),
         "total_symbols": total_symbols,
@@ -338,8 +344,46 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
         "embedding_model": latest_ver.embedding_model if latest_ver else None,
         "embedding_dimension": latest_ver.embedding_dimension if latest_ver else None,
         "latest_analysis_run": analysis_run_data,
+        "language_breakdown": language_breakdown,
         "files": files_list,
     }
+
+@router.get("/{id}/versions/{version_id}/source", response_model=IndexedSourceSchema)
+async def get_indexed_source(
+    id: str,
+    version_id: str,
+    file_path: str = Query(..., min_length=1),
+    start_line: int = Query(1, ge=1),
+    limit: int = Query(100, ge=1, le=200),
+    db: AsyncSession = Depends(get_async_session),
+):
+    statement = (
+        select(RepositoryVersion.commit_hash, FileContent.content)
+        .select_from(File)
+        .join(RepositoryVersion)
+        .outerjoin(FileContent)
+        .where(
+            RepositoryVersion.id == version_id,
+            RepositoryVersion.repository_id == id,
+            RepositoryVersion.status == "COMPLETED",
+            File.path == file_path,
+        )
+    )
+    result = (await db.execute(statement)).one_or_none()
+    if result is None:
+        raise HTTPException(status_code=404, detail="File not found in this repository snapshot")
+    commit_hash, content = result
+    if content is None:
+        raise HTTPException(status_code=404, detail="Indexed source is unavailable for this snapshot. Re-ingest to store it.")
+
+    # Match the universal-newline behavior used when counting physical file lines.
+    lines = [line.removesuffix("\n") for line in StringIO(content, newline=None)]
+    if start_line > max(1, len(lines)):
+        raise HTTPException(status_code=416, detail="Requested line is outside the indexed source")
+    return IndexedSourceSchema(
+        version_id=version_id, commit_hash=commit_hash, file_path=file_path,
+        start_line=start_line, total_lines=len(lines), lines=lines[start_line - 1 : start_line - 1 + limit],
+    )
 
 @router.get("/{id}/graph", response_model=RepositoryGraphResponse)
 async def get_repository_graph(
@@ -651,6 +695,7 @@ async def search_repository(
 
     return SearchResponse(
         query=payload.query,
+        version_id=latest_ver.id,
         total_results=len(result_items),
         results=result_items,
     )
@@ -678,6 +723,7 @@ async def chat_with_repository(
 
     return ChatResponse(
         session_id=chat_data["session_id"],
+        version_id=chat_data["version_id"],
         message_id=chat_data["message_id"],
         response=chat_data["response"],
         citations=[

@@ -43,6 +43,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-028: Completed Snapshots and Repository-Scoped Resource Lookups](#adr-028-completed-snapshots-and-repository-scoped-resource-lookups)
 - [ADR-029: Publish Independent Repository Snapshots Atomically](#adr-029-publish-independent-repository-snapshots-atomically)
 - [ADR-030: Resolve JavaScript and TypeScript Calls Through Local Imports](#adr-030-resolve-javascript-and-typescript-calls-through-local-imports)
+- [ADR-031: Pin Source Navigation to the Producing Snapshot](#adr-031-pin-source-navigation-to-the-producing-snapshot)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -543,6 +544,23 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — A graph may have fewer edges when the only prior evidence was a global name match. Re-ingesting existing repositories applies the updated parser and resolver.
 - **When we should reconsider** — When benchmark repositories show that aliases, re-exports, or dynamic dispatch account for a significant share of missed edges, compare a project-aware resolver against measured precision and cost.
 - **Interview explanation** — “I used AST import bindings to constrain each cross-file lookup to the intended module. That made edges explainable and avoided linking unrelated same-named functions when a module could not be resolved.”
+
+---
+
+### ADR-031: Pin Source Navigation to the Producing Snapshot
+
+- **Status** — Implemented in M4.
+- **Context and problem** — The workspace passed a file name and discarded the line number. Looking up a historical finding against the latest file list can also show a different revision or another file with the same name.
+- **Chosen solution** — Carry the snapshot ID, exact repository-relative path, and line range from the evidence to the source viewer. The API verifies repository membership and completion, and serves bounded windows from stored source.
+- **Why this approach was selected** — Stored source preserves the coordinates used during analysis. An immutable snapshot makes navigation independent of concurrent ingestion.
+- **Alternatives considered** — Link to the remote branch or show the retrieved code chunk. Both could display code without an additional source endpoint.
+- **Why alternatives were rejected** — Branch contents can move, and chunks can have synthetic headers, overlap, or omit the context around a reference.
+- **Implementation details** — `apps/api/app/api/v1/repositories.py` serves indexed source and returns the producing snapshot for search and chat. `apps/web/components/SourceExcerpt.tsx` requests an excerpt and highlights the evidence range. `packages/code_intel/rag/citation_validator.py` rejects guessed paths and invalid line coordinates and requires chat citations to be contained in retrieved evidence.
+- **Trade-offs and limitations** — Older snapshots without stored source need re-ingestion. Valid citation coordinates establish that the text was retrieved. They do not establish that the generated prose follows from that text.
+- **Scalability implications** — Source is fetched on demand and each response is capped by line count. Individual file size is already bounded during ingestion.
+- **Consequences** — A graph node, search result, citation, or audit finding can open its own source revision even after a new snapshot is published.
+- **When we should reconsider** — Revisit excerpt caching or precomputed line indexes if measured source browsing cost justifies them.
+- **Interview explanation** — “Every evidence link carries a snapshot ID and exact line coordinates. That keeps it reproducible as the repository changes, and it lets the server reject locations that do not belong to the requested snapshot.”
 
 ---
 

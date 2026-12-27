@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M4 — Indexed source navigation
+
+- Open exact indexed source from graph nodes, search results, chat citations, and audit findings. Source windows preserve physical line numbers and show the producing commit.
+- Validate chat citation locations against retrieved code ranges. Reject invalid coordinates and ambiguous paths.
+
 ## M4 — Graph contracts and ECMAScript imports
 
 - Display source paths and line ranges from the graph API. Fix path search and file filtering, and clear stale dependency details when selecting another symbol.

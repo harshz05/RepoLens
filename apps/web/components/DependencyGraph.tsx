@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import type { SourceLocation } from "./SourceExcerpt";
 import {
   ReactFlow,
   Background,
@@ -129,14 +130,15 @@ const nodeTypes = {
 
 interface DependencyGraphProps {
   repositoryId: string;
-  onSelectSymbol?: (symbolId: string) => void;
+  onNavigateToSource?: (location: SourceLocation) => void;
 }
 
 export default function DependencyGraph({
   repositoryId,
-  onSelectSymbol,
+  onNavigateToSource,
 }: DependencyGraphProps) {
   const [graphData, setGraphData] = useState<{
+    version_id: string;
     total_nodes: number;
     total_edges: number;
     nodes: GraphNodeData[];
@@ -300,7 +302,6 @@ export default function DependencyGraph({
     setSelectedNodeData(node.data);
     setSelectedSymbolDetail(null);
     setDetailError(null);
-    onSelectSymbol?.(node.id);
 
     try {
       const res = await fetch(
@@ -470,6 +471,20 @@ export default function DependencyGraph({
                 ✕
               </button>
             </div>
+
+            {onNavigateToSource && graphData?.version_id && (
+              <button
+                className="rounded border border-obsidian-border px-2 py-1 text-xs text-white"
+                onClick={() => onNavigateToSource({
+                  versionId: graphData.version_id,
+                  filePath: selectedNodeData.file_path,
+                  startLine: selectedNodeData.line_range[0],
+                  endLine: selectedNodeData.line_range[1],
+                })}
+              >
+                Open indexed source
+              </button>
+            )}
 
             {selectedNodeData.signature && (
               <div className="space-y-1">

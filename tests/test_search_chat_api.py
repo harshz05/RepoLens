@@ -81,6 +81,7 @@ async def test_search_and_chat_api_endpoints():
         await session.commit()
 
         repo_id = repo.id
+        version_id = ver.id
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # 1. Test POST /api/v1/repositories/{id}/search (Hybrid mode)
@@ -90,6 +91,7 @@ async def test_search_and_chat_api_endpoints():
         )
         assert search_resp.status_code == 200
         search_data = search_resp.json()
+        assert search_data["version_id"] == version_id
         assert search_data["total_results"] >= 1
         assert "src/auth_service.py" in search_data["results"][0]["file_path"]
 
@@ -110,6 +112,7 @@ async def test_search_and_chat_api_endpoints():
         )
         assert chat_resp.status_code == 200
         chat_data = chat_resp.json()
+        assert chat_data["version_id"] == version_id
         assert "response" in chat_data
         assert len(chat_data["citations"]) >= 1
         assert chat_data["citations"][0]["file_path"] == "src/auth_service.py"

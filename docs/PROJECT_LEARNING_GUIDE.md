@@ -27,7 +27,7 @@ Follow the source links while studying each flow. The architecture document incl
 
 - **Purpose and use case** — Help a developer follow a code path from a natural-language question to inspectable source.
 - **Flow and data** — `CodebaseRAGService.chat` retrieves chunks with one-hop graph summaries, fences repository text in the prompt, and calls Gemini or generates an offline template response. The citation validator looks up files and line ranges, and the service persists messages, retrieval metadata, and citations. [RAG service](../packages/code_intel/rag/service.py) · [Graph context](../packages/code_intel/retrieval/context_expansion.py) · [Prompt builder](../packages/code_intel/rag/prompt_builder.py) · [Citation validator](../packages/code_intel/rag/citation_validator.py)
-- **Trade-off and interview question** — What can a validated citation prove today? It can identify an indexed file and a normalized line range. Whether the cited code supports a particular claim requires additional validation. The current service can also attach retrieval citations when no generated citation validates.
+- **Trade-off and interview question** — What can a validated citation prove today? It identifies an exact indexed path and a valid line interval within a retrieved chunk. Whether the cited code supports a particular claim requires additional validation. If validation fails, the retrieved chunks remain visible as retrieval context.
 
 ### Repository chat lifecycle
 
@@ -53,6 +53,11 @@ Follow the source links while studying each flow. The architecture document incl
 
 - **Flow and data** — Each submission creates a new draft snapshot. The worker atomically claims its queued run, resolves the Git commit, builds the analysis records in memory, and writes them with the completed state in one transaction. On failure it rolls back and records the terminal error separately. An SSE client reads the current database state before following live updates. [Worker](../services/worker/ingestion_worker.py) · [Snapshot migration](../packages/db/snapshot_migration.py) · [ADR-029](ARCHITECTURE_DECISIONS.md#adr-029-publish-independent-repository-snapshots-atomically)
 - **Trade-off and interview question** — Why keep multiple snapshots at one commit? New parser or indexing behavior can change the evidence derived from the same Git content. A snapshot identifies one analysis, so findings remain linked to their original records. Independent snapshots consume additional storage, and staging consumes working memory.
+
+### Indexed source navigation
+
+- **Flow and data** — Graph, search, chat, and audit views pass the snapshot ID and exact path and range to the inspector. A repository-scoped API reads a bounded source excerpt from `file_contents`. The inspector shows the producing commit and highlights the requested lines. [Source viewer](../apps/web/components/SourceExcerpt.tsx) · [API](../apps/api/app/api/v1/repositories.py) · [ADR-031](ARCHITECTURE_DECISIONS.md#adr-031-pin-source-navigation-to-the-producing-snapshot)
+- **Interview question** — Why open stored source? An audit is about a specific indexed revision. Reading a moving branch or a formatted retrieval chunk would make the evidence harder to reproduce.
 
 ## M5 · Change impact analysis
 

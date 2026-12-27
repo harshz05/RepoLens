@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
+import type { SourceLocation } from "./SourceExcerpt";
 import {
   ShieldAlert,
   ShieldCheck,
@@ -100,7 +101,7 @@ interface QualityFinding {
 
 interface SecurityAuditDashboardProps {
   repositoryId: string;
-  onNavigateToFile?: (filePath: string, startLine: number) => void;
+  onNavigateToFile?: (location: SourceLocation) => void;
 }
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -132,6 +133,8 @@ export default function SecurityAuditDashboard({
   const fetchAuditData = useCallback(async () => {
     try {
       setLoading(true);
+      setSelectedSecurityFinding(null);
+      setSelectedQualityFinding(null);
       const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/audit/latest`);
       if (res.ok) {
         const auditData: AuditSummary = await res.json();
@@ -652,10 +655,13 @@ export default function SecurityAuditDashboard({
             </div>
 
             <div className="flex items-center space-x-2">
-              {onNavigateToFile && (
+              {onNavigateToFile && audit && (
                 <button
                   onClick={() =>
-                    onNavigateToFile(selectedSecurityFinding.file_path, selectedSecurityFinding.start_line)
+                    onNavigateToFile({
+                      versionId: audit.version_id, filePath: selectedSecurityFinding.file_path,
+                      startLine: selectedSecurityFinding.start_line, endLine: selectedSecurityFinding.end_line,
+                    })
                   }
                   className="px-3 py-1.5 rounded-lg bg-electric-indigo hover:bg-electric-indigo/80 text-white text-xs font-mono font-medium flex items-center space-x-1.5 transition shadow-glow"
                 >
@@ -740,10 +746,13 @@ export default function SecurityAuditDashboard({
             </div>
 
             <div className="flex items-center space-x-2">
-              {onNavigateToFile && (
+              {onNavigateToFile && audit && (
                 <button
                   onClick={() =>
-                    onNavigateToFile(selectedQualityFinding.file_path, selectedQualityFinding.start_line)
+                    onNavigateToFile({
+                      versionId: audit.version_id, filePath: selectedQualityFinding.file_path,
+                      startLine: selectedQualityFinding.start_line, endLine: selectedQualityFinding.end_line,
+                    })
                   }
                   className="px-3 py-1.5 rounded-lg bg-electric-indigo hover:bg-electric-indigo/80 text-white text-xs font-mono font-medium flex items-center space-x-1.5 transition shadow-glow"
                 >

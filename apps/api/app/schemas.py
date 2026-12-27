@@ -133,8 +133,17 @@ class SearchResultItemSchema(BaseModel):
 
 class SearchResponse(BaseModel):
     query: str
+    version_id: Optional[str] = None
     total_results: int
     results: List[SearchResultItemSchema]
+
+class IndexedSourceSchema(BaseModel):
+    version_id: str
+    commit_hash: str
+    file_path: str
+    start_line: int
+    total_lines: int
+    lines: List[str]
 
 class ChatRequest(BaseModel):
     message: str = Field(..., json_schema_extra={"example": "How is authentication handled in this repository?"})
@@ -150,6 +159,7 @@ class CitationSchema(BaseModel):
 
 class ChatResponse(BaseModel):
     session_id: str
+    version_id: str
     message_id: str
     response: str
     citations: List[CitationSchema]

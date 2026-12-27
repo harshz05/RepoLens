@@ -30,6 +30,7 @@ import DependencyGraph from "@/components/DependencyGraph";
 import ChatAssistant from "@/components/ChatAssistant";
 import CodeSearch from "@/components/CodeSearch";
 import SecurityAuditDashboard from "@/components/SecurityAuditDashboard";
+import SourceExcerpt, { type SourceLocation } from "@/components/SourceExcerpt";
 
 interface SymbolData {
   id: string;
@@ -80,6 +81,7 @@ interface RepoSummary {
 }
 
 interface RepoDetail extends RepoSummary {
+  version_id: string | null;
   files: FileData[];
   latest_analysis_run?: AnalysisRunData;
 }
@@ -89,7 +91,7 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 export default function CommandCenter() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<RepoDetail | null>(null);
-  const [selectedFile, setSelectedFile] = useState<FileData | null>(null);
+  const [sourceLocation, setSourceLocation] = useState<SourceLocation | null>(null);
   const [activeTab, setActiveTab] = useState<"graph" | "chat" | "search" | "inspector" | "audit">("graph");
 
   // Ingestion form state
@@ -134,9 +136,9 @@ export default function CommandCenter() {
       if (res.ok) {
         const data = await res.json();
         setSelectedRepo(data);
-        if (data.files && data.files.length > 0) {
-          setSelectedFile(data.files[0]);
-        }
+        setSourceLocation(data.version_id && data.files?.length
+          ? { versionId: data.version_id, filePath: data.files[0].path, startLine: 1, endLine: 1 }
+          : null);
       }
     } catch (err) {
       console.error("Failed to fetch repository detail:", err);
@@ -202,14 +204,13 @@ export default function CommandCenter() {
     }
   };
 
-  const handleSelectFileFromCitation = (filePath: string, line?: number) => {
-    if (!selectedRepo) return;
-    const matchedFile = selectedRepo.files.find((f) => f.path === filePath || f.path.endsWith(filePath));
-    if (matchedFile) {
-      setSelectedFile(matchedFile);
-      setActiveTab("inspector");
-    }
+  const navigateToSource = (location: SourceLocation) => {
+    setSourceLocation(location);
+    setActiveTab("inspector");
   };
+  const selectedFile = sourceLocation && selectedRepo?.version_id === sourceLocation.versionId
+    ? selectedRepo.files.find((file) => file.path === sourceLocation.filePath)
+    : undefined;
 
   // Aggregated platform stats
   const totalRepos = repos.length;
@@ -568,9 +569,7 @@ export default function CommandCenter() {
               <DependencyGraph
                 key={selectedRepo.id}
                 repositoryId={selectedRepo.id}
-                onSelectSymbol={(symId) => {
-                  // Optional symbol selection callback
-                }}
+                onNavigateToSource={navigateToSource}
               />
             ) : activeTab === "chat" ? (
               /* TAB 2: Grounded Gemini RAG Chat Cockpit */
@@ -580,23 +579,25 @@ export default function CommandCenter() {
                   repositoryId={selectedRepo.id}
                   repositoryName={`${selectedRepo.owner}/${selectedRepo.name}`}
                   embeddingModel={selectedRepo.embedding_model || "models/gemini-embedding-2"}
-                  onSelectFile={handleSelectFileFromCitation}
+                  onSelectFile={navigateToSource}
                 />
               </div>
             ) : activeTab === "search" ? (
               /* TAB 3: Hybrid & Vector Code Search */
               <div className="h-[750px]">
                 <CodeSearch
+                  key={selectedRepo.id}
                   repositoryId={selectedRepo.id}
                   languages={Object.keys(selectedRepo.language_breakdown || {})}
-                  onSelectFile={handleSelectFileFromCitation}
+                  onSelectFile={navigateToSource}
                 />
               </div>
             ) : activeTab === "audit" ? (
               /* TAB 4: Security & Code Quality Intelligence Console */
               <SecurityAuditDashboard
+                key={selectedRepo.id}
                 repositoryId={selectedRepo.id}
-                onNavigateToFile={handleSelectFileFromCitation}
+                onNavigateToFile={navigateToSource}
               />
             ) : (
               /* TAB 5: Source Code & AST Inspector */
@@ -609,7 +610,11 @@ export default function CommandCenter() {
                   {selectedRepo.files.map((file) => (
                     <div
                       key={file.id}
-                      onClick={() => setSelectedFile(file)}
+                      onClick={() => {
+                        if (selectedRepo.version_id) {
+                          navigateToSource({ versionId: selectedRepo.version_id, filePath: file.path, startLine: 1, endLine: 1 });
+                        }
+                      }}
                       className={`px-2.5 py-2 rounded-lg text-xs font-mono cursor-pointer transition flex items-center justify-between ${
                         selectedFile?.id === file.id
                           ? "bg-electric-indigo/20 text-white font-bold border border-electric-indigo/40"
@@ -627,6 +632,13 @@ export default function CommandCenter() {
 
                 {/* File Symbol Detail Viewer */}
                 <div className="flex-1 p-5 overflow-y-auto space-y-5 bg-obsidian-base">
+                  {sourceLocation && (
+                    <SourceExcerpt
+                      key={JSON.stringify([selectedRepo.id, sourceLocation])}
+                      repositoryId={selectedRepo.id}
+                      location={sourceLocation}
+                    />
+                  )}
                   {selectedFile ? (
                     <>
                       <div className="flex items-start justify-between border-b border-obsidian-border pb-3">
@@ -688,7 +700,7 @@ export default function CommandCenter() {
                         )}
                       </div>
                     </>
-                  ) : (
+                  ) : !sourceLocation && (
                     <div className="text-center text-xs text-gray-500 py-20">
                       Select a file from the list to view AST symbols.
                     </div>

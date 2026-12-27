@@ -15,6 +15,7 @@ test("graph renders API source locations and filters by repository path", async 
     total_symbols: 2,
     total_dependencies: 1,
     total_chunks: 0,
+    version_id: "newer-snapshot",
     files: [],
   };
   await page.route(api, (route) => route.fulfill({ json: [repository], headers }));
@@ -37,6 +38,20 @@ test("graph renders API source locations and filters by repository path", async 
       ],
     },
   }));
+  await page.route(`${api}/graph-repo/symbols/worker/dependencies`, (route) =>
+    route.fulfill({ json: { callers: [], callees: [] }, headers }),
+  );
+  await page.route(`${api}/graph-repo/versions/snapshot/source?*`, (route) => {
+    const { searchParams } = new URL(route.request().url());
+    expect(searchParams.get("file_path")).toBe("src/worker.ts");
+    expect(searchParams.get("start_line")).toBe("4");
+    return route.fulfill({ headers, json: {
+      commit_hash: "indexed-commit",
+      start_line: 4,
+      total_lines: 18,
+      lines: Array.from({ length: 15 }, (_, index) => index === 8 ? "export function run() {" : ""),
+    } });
+  });
 
   const browserErrors: string[] = [];
   page.on("pageerror", (error) => browserErrors.push(error.message));
@@ -58,4 +73,9 @@ test("graph renders API source locations and filters by repository path", async 
   await expect(page.getByText("1 Nodes")).toBeVisible();
   await expect(page.getByText("L12", { exact: true })).toBeVisible();
   expect(browserErrors).toEqual([]);
+  await page.locator(".react-flow__node").getByText("run", { exact: true }).click();
+  await page.getByRole("button", { name: "Open indexed source" }).click();
+  const excerpt = page.getByRole("region", { name: "Indexed source" });
+  await expect(excerpt.getByText("indexed-commit")).toBeVisible();
+  await expect(excerpt.locator('[aria-current="location"] code')).toHaveText("export function run() {");
 });
