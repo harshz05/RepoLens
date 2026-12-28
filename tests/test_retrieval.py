@@ -1,3 +1,4 @@
+import math
 import uuid
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -142,14 +143,26 @@ async def test_multi_signal_retrieval_and_hybrid_rrf(monkeypatch):
 
         # Test Signal 2: Semantic Searcher
         monkeypatch.setattr(semantic_search, "SEMANTIC_BATCH", 1)
+        semantic_query = "credit card payment transaction"
         sem_res = await SemanticSearcher.search(
             session=session,
             repository_version_id=ver.id,
-            query="credit card payment transaction",
+            query=semantic_query,
             provider=provider,
         )
-        assert len(sem_res) >= 1
+        query_vector = provider.embed_query(semantic_query)
+        expected = []
+        for chunk in (chunk_auth, chunk_bill):
+            dot = math.fsum(a * b for a, b in zip(query_vector, chunk.embedding, strict=True))
+            cosine = dot / (math.hypot(*query_vector) * math.hypot(*chunk.embedding))
+            expected.append((max(0.0, min(1.0, cosine)), chunk.id))
+        expected.sort(reverse=True)
+        assert [(hit.score, hit.chunk_id) for hit in sem_res] == [
+            (round(score, 4), chunk_id) for score, chunk_id in expected
+        ]
         assert sem_res[0].symbol_fqn == "services.billing_service.process_payment"
+        top_only = await SemanticSearcher.search(session, ver.id, semantic_query, provider=provider, limit=1)
+        assert [hit.chunk_id for hit in top_only] == [expected[0][1]]
 
         # Test Signal 3: Keyword Searcher
         kw_res = await KeywordSearcher.search(
@@ -197,3 +210,4 @@ async def test_multi_signal_retrieval_and_hybrid_rrf(monkeypatch):
             })
         assert response.status_code == 422
         assert "candidate budget" in response.json()["detail"]
+        assert set(response.json()) == {"detail"}

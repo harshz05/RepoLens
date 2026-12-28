@@ -55,6 +55,7 @@ export default function CodeSearch({
   const [versionId, setVersionId] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -62,6 +63,7 @@ export default function CodeSearch({
 
     setIsSearching(true);
     setHasSearched(true);
+    setSearchError(null);
 
     try {
       const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/search`, {
@@ -81,10 +83,13 @@ export default function CodeSearch({
         setVersionId(data.version_id ?? null);
         setResults(data.results || []);
       } else {
+        const error = res.status === 422 ? await res.json().catch(() => null) : null;
+        setSearchError(typeof error?.detail === "string" ? error.detail : `Search request failed (HTTP ${res.status}).`);
         setResults([]);
       }
     } catch (err) {
       console.error("Search failed:", err);
+      setSearchError("Could not complete the search. Try again.");
       setResults([]);
     } finally {
       setIsSearching(false);
@@ -182,7 +187,9 @@ export default function CodeSearch({
 
       {/* Results Container */}
       <div className="flex-1 overflow-y-auto p-5 space-y-3 font-sans">
-        {results.length > 0 ? (
+        {searchError ? (
+          <p role="alert" className="rounded-lg border border-amber-500/30 p-4 text-sm text-amber-300">{searchError}</p>
+        ) : results.length > 0 ? (
           <div className="space-y-3">
             <div className="flex items-center justify-between text-xs text-slate-400 px-1 font-mono">
               <span>Found {results.length} ranked code chunks</span>

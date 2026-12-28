@@ -92,8 +92,11 @@ test("a truncated overview can load a file omitted from the preview", async ({ p
   const repo = {
     id: "preview", owner: "example", name: "large", default_branch: "main",
     created_at: "2026-01-01T00:00:00Z", latest_status: "COMPLETED",
-    total_files: 2, version_id: "pinned",
-    files: [{ id: "a", path: "a.py" }, { id: "z", path: "z.py" }],
+    total_files: 2, total_symbols: 2, total_dependencies: 0, total_chunks: 0, total_loc: 4,
+    version_id: "pinned",
+    files: ["a.py", "z.py"].map((path) => ({
+      id: path, path, language: "python", line_count: 2, byte_size: 20, symbol_count: 1, symbols: [],
+    })),
   };
   const graph = (path: string, truncated: boolean) => ({
     version_id: "pinned", total_nodes: 1, total_edges: 0, files_count: 1, truncated,

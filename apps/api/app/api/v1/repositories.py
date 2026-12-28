@@ -7,7 +7,7 @@ from typing import List, Dict, Optional
 from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncResult, AsyncSession
 from sqlalchemy.orm import raiseload
 from sqlalchemy import select, func, desc, or_, case
 from sqlalchemy.exc import IntegrityError
@@ -411,6 +411,13 @@ async def get_indexed_source(
         start_line=start_line, total_lines=len(lines), lines=lines[start_line - 1 : start_line - 1 + limit],
     )
 
+async def _graph_rows(result: AsyncResult):
+    """Fetch a partition per driver transition while enforcing the byte budget row by row."""
+    async for partition in result.partitions():
+        for row in partition:
+            yield row
+
+
 @router.get("/{id}/graph", response_model=RepositoryGraphResponse)
 async def get_repository_graph(
     id: str,
@@ -474,7 +481,7 @@ async def get_repository_graph(
         .limit(GRAPH_NODE_LIMIT + 1).execution_options(yield_per=32)
     )
     try:
-        async for symbol, path in symbol_rows:
+        async for symbol, path in _graph_rows(symbol_rows):
             if len(nodes) == GRAPH_NODE_LIMIT:
                 reasons.append("node_limit")
                 break
@@ -503,7 +510,7 @@ async def get_repository_graph(
             .limit(GRAPH_EDGE_LIMIT + 1).execution_options(yield_per=32)
         )
         try:
-            async for dependency, path in edge_rows:
+            async for dependency, path in _graph_rows(edge_rows):
                 if len(edges) == GRAPH_EDGE_LIMIT:
                     reasons.append("edge_limit")
                     break
