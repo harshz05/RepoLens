@@ -51,7 +51,7 @@ RepoLens follows a **Modular Monolith / Service-Oriented Architecture** designed
 
 1. **Presentation Layer (Web App):** Built with Next.js 15 (App Router), TypeScript, Tailwind CSS, shadcn/ui, Monaco Editor, and React Flow. Serves as a high-density, dark IDE-inspired command center.
 2. **API & Gateway Layer (Control Plane):** Built with FastAPI (Python 3.12). Handles client authentication, REST API endpoints, SSE event streaming, and request orchestration.
-3. **Task & Queue Layer (Asynchronous Processing):** Redis 7+ serving as both a message broker for ARQ/Celery background task workers and a Pub/Sub channel for real-time progress events.
+3. **Task & Queue Layer (Asynchronous Processing):** The shared database stores active ingestion and audit jobs. Independent worker processes claim them with expiring leases. API instances stream the current progress committed on each run.
 4. **Code Intelligence & Extraction Engine (Worker Service):** Python workers equipped with Tree-sitter parsers. Conducts multi-language AST extraction, symbol normalization, framework detection (FastAPI routes, Next.js pages, SQLAlchemy models), and AST-aware code chunking.
 5. **Persistence Layer (Unified Database):** PostgreSQL 16 with the `pgvector` extension. Acts as the single source of truth for relational metadata, AST symbol tables, graph dependency edges, analysis findings, and high-dimensional code embeddings (768-dim / 1536-dim).
 6. **AI Orchestration Layer (Gemini Integration):** Interfaces with Google Gemini 1.5/2.0 APIs for high-context grounding, architectural summarization, security reasoning, and grounded RAG response generation.
@@ -71,11 +71,6 @@ graph TB
         SSEStreamer["SSE Event Streamer"]
     end
 
-    subgraph Queue ["Message Broker & Pub/Sub"]
-        RedisQueue["Redis 7 (ARQ / Celery Task Queue)"]
-        RedisPubSub["Redis Pub/Sub Channel"]
-    end
-
     subgraph Processing ["Background Processing Service"]
         WorkerPool["Async Worker Pool"]
         GitWorker["Git Ingestion Worker"]
@@ -86,8 +81,10 @@ graph TB
     end
 
     subgraph Storage ["Persistence Layer (PostgreSQL 16 + pgvector)"]
-        DB Relational ["Relational DB\n(Users, Repos, Symbols, Graph Edges)"]
-        DB Vector ["pgvector Store\n(AST Code Chunks & Vectors)"]
+        Relational["Repositories, symbols, edges, findings"]
+        Vectors["pgvector store"]
+        JobQueue["Active jobs and leases"]
+        RunProgress["Current run progress"]
     end
 
     subgraph External ["External Services"]
@@ -99,23 +96,22 @@ graph TB
     UI -->|HTTPS / REST| APIRouter
     UI -->|SSE Connection| SSEStreamer
     APIRouter --> AuthMiddleware
-    APIRouter -->|Enqueue Ingestion Job| RedisQueue
-    APIRouter -->|Read/Write Metadata| DB Relational
+    APIRouter -->|Enqueue ingestion or audit| JobQueue
+    APIRouter -->|Read and write metadata| Relational
 
-    RedisQueue --> WorkerPool
+    WorkerPool -->|Claim and renew| JobQueue
     WorkerPool --> GitWorker
+    WorkerPool --> SASTWorker
     GitWorker -->|Clone Sandbox| GitHubAPI
     GitWorker --> ASTWorker
     ASTWorker --> GraphWorker
-    GraphWorker --> SASTWorker
-    SASTWorker --> EmbeddingWorker
+    GraphWorker --> EmbeddingWorker
 
     EmbeddingWorker -->|Generate Vector Embeddings| GeminiAPI
-    WorkerPool -->|Write Parsed AST & Graph| DB Relational
-    WorkerPool -->|Write Embeddings| DB Vector
-    WorkerPool -->|Publish Status Updates| RedisPubSub
-
-    RedisPubSub --> SSEStreamer
+    WorkerPool -->|Publish evidence| Relational
+    WorkerPool -->|Write embeddings| Vectors
+    WorkerPool -->|Commit progress| RunProgress
+    SSEStreamer -->|Read current state| RunProgress
 ```
 
 ---
@@ -402,38 +398,39 @@ erDiagram
 
 ## 4. Repository Ingestion Pipeline
 
-The ingestion pipeline is designed as an idempotent, fault-tolerant asynchronous state machine.
+Ingestion has a durable run state and separate processing stages. An audit uses the same run states with its own stages.
 
 ### Processing Pipeline Stages
 
 ```mermaid
 stateDiagram-v2
-    [*] --> QUEUED : GitHub URL Submitted
-    QUEUED --> CLONING : Worker Picks Up Job
-    CLONING --> FILTERING : Shallow Git Clone Done
-    FILTERING --> PARSING : Exclude ignored files (.gitignore)
-    PARSING --> GRAPH_BUILDING : Tree-sitter AST Extraction Done
-    GRAPH_BUILDING --> SAST_SCANNING : Call/Dependency Edges Saved
-    SAST_SCANNING --> EMBEDDING : Security & Quality Rules Executed
-    EMBEDDING --> FINALIZING : Code Chunks Embeddings in pgvector
-    FINALIZING --> COMPLETED : Architecture Summary via Gemini
-    
-    CLONING --> FAILED : Timeout / invalid repo
-    PARSING --> FAILED : Invalid AST / syntax crash
-    EMBEDDING --> FAILED : Gemini API Rate limit exhaust
+    [*] --> QUEUED : Submission committed
+    QUEUED --> IN_PROGRESS : Worker claims job
+    state IN_PROGRESS {
+        [*] --> CLONING
+        CLONING --> FILTERING
+        FILTERING --> PARSING
+        PARSING --> GRAPH_BUILDING
+        GRAPH_BUILDING --> EMBEDDING
+        EMBEDDING --> FINALIZING
+    }
+    IN_PROGRESS --> IN_PROGRESS : Another worker claims an expired lease
+    IN_PROGRESS --> QUEUED : Retryable failure with attempts left
+    IN_PROGRESS --> FAILED : Terminal failure or attempt budget exhausted
+    IN_PROGRESS --> COMPLETED : Evidence and terminal state committed
 ```
 
 ### Worker Responsibilities & Failure Tactics
 
 1. **Job States & Idempotency:**
-   - Analysis runs are locked via the repository `commit_hash`.
-   - Re-analyzing the same commit returns the cached `analysis_run_id` immediately without re-cloning.
+   - A submission creates a run and queue entry in the same transaction. Ingestion also creates an unpublished snapshot. Separate submissions may intentionally index the same commit again.
+   - A claim owns one run through a renewable lease and a unique token. Publication locks and verifies that token before committing all evidence and the terminal state together.
 2. **Partial Failures & Error Recovery:**
-   - **File Level:** If Tree-sitter fails on an unparseable or syntax-broken file, the file is logged with a `PARSING_ERROR` quality finding, and the ingestion proceeds for remaining files.
-   - **API Rate Limits:** Embedder retries Gemini API calls using exponential backoff with jitter (`backoff_factor=2`, max 5 retries).
+   - Workers can reclaim an expired lease. A retry starts work again from the saved inputs and reuses any commit already resolved and persisted. A job that exhausts attempts ends in `FAILED`.
+   - Timeout, transient embedding unavailability, and operational database errors can be retried. Validation, resource-limit, and other ordinary application errors are terminal.
 3. **Progress Reporting & Cancellation:**
-   - Workers publish JSON state updates to Redis Pub/Sub topic `repo:progress:<analysis_run_id>`.
-   - Cancellation tokens stored in Redis allow workers to gracefully abort long-running git clones or embedding tasks if requested by the user.
+   - Any API instance reads the latest committed run state and streams changes over SSE. Reconnection starts from that state. Intermediate stages may be coalesced.
+   - Process termination leaves durable work eligible for recovery after its lease. User-initiated job cancellation would require a separate state transition and API.
 
 ---
 
@@ -706,8 +703,7 @@ RepoLens selects **Server-Sent Events (SSE)** over WebSockets and HTTP Polling.
   - WebSockets introduce unnecessary state management overhead for unidirectional server-to-client streaming (progress updates and LLM chat responses).
   - SSE operates natively over standard HTTP/2 and HTTP/3 without firewall blocking or complex WebSocket handshake proxy configuration.
   - Built-in automatic reconnection logic on client disconnects.
-- **Why SSE over Polling?**
-  - Polling floods the API gateway with thousands of redundant requests per second during multi-minute repository ingestion pipelines.
+- **Progress source:** Each connected API stream reads the shared run row once per second and emits changes and idle heartbeats. This keeps reconnect behavior independent of the API instance. Database read load grows with the number of connected viewers.
 
 ---
 
@@ -800,8 +796,8 @@ RepoLens features a **$10,000+ developer IDE product aesthetic** designed for hi
 The M5 baseline persists job progress and uses application and server logging. The following telemetry is planned. The [M6 roadmap](M6_READINESS.md#prioritized-implementation-batches) starts with phase timings and measurements that support the deployment gates.
 
 1. **Structured JSON Logging:** All log entries output formatted JSON with `trace_id`, `repository_id`, and `analysis_run_id`.
-2. **OpenTelemetry Tracing:** Spans track request duration through FastAPI -> Redis Queue -> Worker -> Tree-sitter -> PostgreSQL -> Gemini API.
-3. **Metrics Collection:** Prometheus gauges measure Celery queue lag, AST parse time per 1k LOC, and Gemini embedding token counts.
+2. **OpenTelemetry Tracing:** Planned spans cover FastAPI, database dispatch, worker stages, Tree-sitter, and provider calls.
+3. **Metrics Collection:** Planned measurements include queue lag, lease expiration, per-stage latency, and Gemini embedding usage.
 
 ---
 
@@ -893,6 +889,8 @@ gantt
   - Verify Gemini behavior and complete the deployment and operational checks. See the [ordered roadmap and exit criteria](M6_READINESS.md#prioritized-implementation-batches).
 
 Batch 2 keeps atomic snapshot publication and exact in-scope semantic ranking. Ingestion rejects oversized indexed workloads before publication. Semantic search applies SQL scope and budgets before materializing vectors, and the search panel displays any candidate-budget refusal. Repository detail batches symbol reads. The graph endpoint bounds nodes, edges, and serialized items and labels partial responses. The UI loads a file scope on the producing snapshot when the overview is partial. See [performance verification](M6_PERFORMANCE.md) and [ADR-037](ARCHITECTURE_DECISIONS.md#adr-037-bound-ingestion-and-make-read-budgets-visible).
+
+Batch 3 makes ingestion and audits durable across process restarts. Start the [worker](DEVELOPMENT.md#3-running-backend-services) separately from the API. PostgreSQL and file-backed SQLite share the same claim, publication, and reconnect contract. [Recovery design and test record](M6_READINESS.md#batch-3-durable-jobs-and-recovery) · [ADR-038](ARCHITECTURE_DECISIONS.md#adr-038-use-database-leases-for-durable-jobs-and-progress)
 
 ---
 

@@ -53,6 +53,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 ### Milestone 6: Production readiness
 - [ADR-036: Version PostgreSQL Storage and Record Embedding Provenance](#adr-036-version-postgresql-storage-and-record-embedding-provenance)
 - [ADR-037: Bound Ingestion and Make Read Budgets Visible](#adr-037-bound-ingestion-and-make-read-budgets-visible)
+- [ADR-038: Use Database Leases for Durable Jobs and Progress](#adr-038-use-database-leases-for-durable-jobs-and-progress)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -660,6 +661,19 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Scalability and consequences** — Repository detail has a fixed query count for a nonempty snapshot, while serialization grows with the number of files and symbols. Exact ranking grows with the accepted candidate count. Graph response and layout work are bounded by admitted items. Concurrent ingestion memory and checkout disk still need separate capacity controls.
 - **When to revisit** — Revisit memory placement and repository paging when the supported fixture size or measured concurrency exceeds the single-worker envelope. Revisit ranking and graph budgets against query plans, recall, and rendering measurements.
 - **Interview explanation** — “Limiting a response is only useful if it also bounds the work we want to control. I kept a complete-snapshot transaction, rejected oversize ingestion, and used streamed exact ranking for the accepted candidate set. Graph limits are visible, and opening a file stays on the same indexed snapshot.”
+
+---
+
+### ADR-038: Use Database Leases for Durable Jobs and Progress
+
+- **Status** — Implemented in M6 Batch 3. Updates the dispatch and progress mechanisms described in ADR-004 and ADR-005 while keeping SSE and completed-snapshot reads.
+- **Context** — Queued runs existed in the database, but FastAPI callbacks carried the requested commit or audit option. A restart could strand queued and running work. A process-local publisher could only notify SSE connections on the same API instance.
+- **Decision** — Store job inputs alongside the run inside the enqueue transaction. A separate worker uses an atomic database claim, a deadline based on database time, and a fresh ownership token per attempt. PostgreSQL skips rows already locked by other claimants. SQLite serializes claim writes. Every progress write checks ownership. Publication checks ownership and holds the queue-row lock until it commits the complete evidence and terminal state and removes the active job.
+- **Alternatives considered** — The existing callback model is convenient in one process but loses dispatch on restart. A Redis queue and pub/sub could improve wakeup latency at scale, but Redis delivery would need coordination with the database transaction, and subscribers would still need a persisted state for reconnects. The database already persists the evidence and job status, so polling and a database claim meet this batch's requirements without an outbox or another required service.
+- **Trade-offs** — Delivery can occur more than once after expiry. Publishing a result is guarded for each run ID. Separate submissions create separate runs. Recovered workers rebuild from the beginning and can repeat Git and provider work. A branch is pinned after the first successful resolution. Checks use database time, and worker capacity is per process. One current state per run keeps storage independent of poll frequency and reconnects. Rapid intermediate stages can be missed.
+- **Implementation** — [Queue and lease operations](../packages/db/jobs.py) · [Schema upgrade](../packages/db/job_migration.py) · [Worker process](../services/worker/runner.py) · [Ingestion](../services/worker/ingestion_worker.py) · [Audit](../services/worker/audit_worker.py) · [SSE and admission](../apps/api/app/api/v1/repositories.py)
+- **Consequences and when to revisit** — A stopped worker can be replaced without exposing a partial index. Admission serializes briefly and each open stream polls one database row per second. Revisit wakeups and stream fan-out when polling load is measured as a bottleneck. Add separate retention, cancellation, or tenant quotas when deployment requirements call for them.
+- **Interview explanation** — “A lease gives a worker temporary ownership. When a worker disappears, another worker can take over. We check the new attempt token in the same transaction that publishes results, so the previous owner cannot overwrite them if it wakes up later.”
 
 ---
 

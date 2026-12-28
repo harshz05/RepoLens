@@ -99,6 +99,55 @@ Batch 2 meets its exit criteria. Serial baseline and final runs cover ingestion,
 
 The evidence covers single-process ingestion on the measured laptop, graph previews on the measured browser, and database compatibility in the hosted fixture. PostgreSQL throughput and query plans, peak resource use under concurrent jobs, and live Gemini latency and retrieval quality remain unmeasured. Repository detail still serializes the complete indexed file and symbol list.
 
+## Batch 3 durable jobs and recovery
+
+Previously the API stored status, registered a FastAPI background callback, and passed some job inputs only in memory. Progress subscribers and their per-connection queues lived in the API process. An ordinary caught exception rolled back draft evidence, but a process exit could strand the run. The Redis service in Compose had no application dispatch or progress role.
+
+### Lifecycle and recovery
+
+| Transition | Behavior |
+| --- | --- |
+| Submit → `QUEUED` | The request transaction admits the job, persists its inputs, and creates the run. Ingestion gets a separate pending snapshot. Queue-full requests return 503 with `Retry-After` and make no draft. |
+| Claim → `IN_PROGRESS` | An atomic update assigns an attempt number, owner token, and lease deadline. PostgreSQL skips locked candidate rows. SQLite serializes writes. The worker renews the lease through a separate session every third of the lease period. |
+| Transient error → `QUEUED` | The worker rolls back evidence, records the error, and schedules a retry with exponential delay capped at 30 seconds. Timeout, exhausted transient embedding requests, and operational DB errors are eligible. Other application errors are terminal. |
+| Expired lease → new attempt or `FAILED` | A replacement clears the old ownership by assigning a new token. The worker restarts from the saved inputs. Exhaustion records a terminal failure without starting another pipeline attempt. |
+| Publish → `COMPLETED` | The worker verifies ownership and holds the lock through a single commit of evidence, terminal status, and queue removal. A failed or stale worker cannot publish partial evidence. |
+
+Defaults are 100 active jobs including leases, three attempts, a 120-second lease, and one SQLite or two PostgreSQL slots per worker process. Idle slots check for due work once per second. Recovery needs an available worker and database. Ingestion retries reuse the commit once the worker resolves and persists it. Earlier failures can still resolve a moved branch. Audits retain their input snapshot and AI option while queued or running. Schema revision 2 marks unfinished legacy work as failed because old callback inputs are unavailable. Stop old process versions before applying it. [Runtime setup](DEVELOPMENT.md#3-running-backend-services) · [ADR-038](ARCHITECTURE_DECISIONS.md#adr-038-use-database-leases-for-durable-jobs-and-progress)
+
+Any API instance can send the current persisted run state on connect and poll for changes, including progress resetting on a retry. The browser reconnects automatically and caps its local ingestion log at 120 entries. The server retains one current progress record per run and deletes the queue entry on completion or terminal failure. It can coalesce intermediate stages. Historic domain runs and indexed evidence follow their existing lifetime.
+
+### Recovery boundaries
+
+- A worker crash can repeat Git, parsing, or charged provider calls. Only evidence publication is protected against duplicate attempts for the same run. Submitting twice creates two logical runs.
+- Jobs restart from their inputs after a crash, and users have no cancellation endpoint. A hard process kill can leave a temporary checkout or a Git child process behind. A long synchronous stage can delay renewal and cause another worker to restart the attempt once the lease expires.
+- Per-process slots bound concurrency locally. Total simultaneous work depends on worker process count. The shared admission cap limits all active jobs but does not provide per-user quotas.
+- Recovery waits for a healthy database and worker. Active SSE connections each query the database once per second. Retention of historic evidence, aggressive CPU or disk limits, and deployment-level monitoring are separate work.
+
+### Validation commands
+
+- Windows SQLite from the root with `DATABASE_URL=sqlite+aiosqlite:///:memory:`, an empty `GEMINI_API_KEY`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. Run `python -B -m pytest -p no:cacheprovider -p asyncio -q`.
+- Real PostgreSQL 16 and pgvector on GitHub Actions with `REPOLENS_PG_TEST_URL` set to the disposable database. Run `python -m pytest -q -s tests/test_postgres_storage.py`.
+- Windows Chrome from `apps/web` with `PLAYWRIGHT_CHANNEL=chrome`. Run `npm.cmd run build`, `node_modules\.bin\tsc.cmd --noEmit --incremental false`, and `npm.cmd run test:e2e -- --workers=2`.
+
+The [process restart test](../tests/test_durable_jobs.py) submits through API A, observes queued and live progress through API B, kills a worker with uncommitted evidence, and reconnects to a restarted API. A new worker publishes the same run and its pinned commit exactly once. It also executes an audit with the stored AI-review flag. The SQLite burst test exercises the real queue with two worker slots and 20 test operations. PostgreSQL tests cover revision 1 upgrades, locked candidates, competing claims, stale ownership, concurrent admission, transactional publication retry, and expired final attempts. [PostgreSQL tests](../tests/test_postgres_storage.py) · [Chrome reconnect test](../apps/web/tests/ingestion-progress.spec.ts)
+
+The final local SQLite suite ran on Windows 11 with Python 3.12.4 and passed 127 tests in 73.44 seconds. Ten PostgreSQL-only cases skipped locally. The production build, standalone TypeScript check, and 11 installed Chrome browser tests passed. An initial production build caught a nullable progress state in the browser log code. The final build passed after correcting the type guard. The two-file benchmark smoke also passed with `python -B -m benchmarks.workload --files 2 --repeat 1 --only ingestion`.
+
+The live Flask smoke ran the production browser, FastAPI, and the independent worker with a fresh file-backed SQLite database and local embeddings. It indexed commit `49943b5a94413a530761350f04e896f76e8d620e`, audited all 224 files, and verified graph and indexed-source navigation. The command completed one test in 41.2 seconds.
+
+```powershell
+# Run from apps/web after a production build.
+$smokeFile = Join-Path $env:TEMP ('repolens-m6-durable-live-' + [guid]::NewGuid().ToString('N') + '.db')
+$env:REPOLENS_SMOKE_DB = 'sqlite+aiosqlite:///' + $smokeFile.Replace('\', '/')
+$env:PLAYWRIGHT_CHANNEL = 'chrome'
+node_modules\.bin\playwright.cmd test --config playwright.live.config.ts m4-release.live.ts --grep 'pallets/flask publishes' --reporter=list
+```
+
+On `d72d3d8`, hosted CI ran SQLite with 127 passed and ten skipped in 14.85 seconds. The disposable database reported PostgreSQL 16.14 and pgvector 0.8.2. All ten PostgreSQL cases passed in 5.17 seconds. The frontend job passed its production build and standalone TypeScript check and ran 11 Chromium regressions in 5.8 seconds. A local PostgreSQL service was unavailable. [Hosted Batch 3 CI](https://github.com/harshz05/RepoLens/actions/runs/52352027748)
+
+Batch 3 meets the recovery exit criteria for this environment. The tests recovered queued work after API restart, rolled back evidence from a killed worker, rejected stale ownership, and observed the same run across API instances. The hosted PostgreSQL suite separately verified its locking, retries, migration, and publication semantics.
+
 ### Interview notes for the audit
 
 - **Atomic publication and recovery solve different problems.** A transaction protects readers from a partial index. Persisted inputs and recoverable claims address a worker disappearing after the request has completed. Demonstrate each by killing the process at different points while an older, readable snapshot exists.

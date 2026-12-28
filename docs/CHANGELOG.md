@@ -2,6 +2,13 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M6 Batch 3 — Durable jobs and recovery
+
+- Persist ingestion and audit work before returning from the API and run it in a separate worker.
+- Add atomic claims, expiring leases, bounded retries, queue admission, and fenced snapshot and audit publication.
+- Stream committed progress from any API instance and reconnect the browser to the current run state.
+- Add PostgreSQL schema revision 2 and mark unfinished legacy callback runs for resubmission.
+
 ## M6 Batch 2 — Performance and resource limits
 
 - Add reproducible ingestion, retrieval, repository detail, dependency graph, and change-impact benchmarks.
