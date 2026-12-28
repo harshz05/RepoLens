@@ -33,6 +33,7 @@ async def test_search_and_chat_api_endpoints():
             status="COMPLETED",
             embedding_model=provider.model_name,
             embedding_dimension=provider.dimension,
+            embedding_provider=provider.provider_id,
         )
         session.add(ver)
         await session.flush()
@@ -75,6 +76,7 @@ async def test_search_and_chat_api_endpoints():
             token_count=20,
             embedding_model=provider.model_name,
             embedding_dimension=provider.dimension,
+            embedding_provider=provider.provider_id,
             embedding=provider.embed_document("src/auth_service.py | Symbol: AuthService", chunk_content),
         )
         session.add(c1)

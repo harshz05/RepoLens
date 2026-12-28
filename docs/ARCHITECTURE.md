@@ -13,6 +13,8 @@
 
 This document defines the complete end-to-end production architecture, monorepo structure, database schemas, asynchronous ingestion pipelines, AI/RAG grounding mechanisms, UI design system, and security threat models required to build RepoLens as a scalable, high-performance developer platform.
 
+The blueprint includes planned components. At the verified M5 baseline, the application uses FastAPI background tasks, a process-local progress broker, and Python-side retrieval ranking. Hosted CI verifies SQLite. PostgreSQL migrations, live Gemini, durable workers, and production performance still need their own evidence. See the [M6 readiness audit](M6_READINESS.md) for the current implementation and release gates.
+
 ---
 
 ## Table of Contents
@@ -193,6 +195,12 @@ RepoLens/
 ---
 
 ## 3. Database Architecture
+
+### M6 Batch 1 storage contract
+
+PostgreSQL uses a native `vector` column with a per-row dimension check. SQLite stores JSON arrays in a text column. The snapshot and its chunks record the actual provider, model, and dimensions. Legacy vectors preserve their data and IDs with unknown provider provenance. Re-embedding is required before semantic lookup can use them. See [ADR-036](ARCHITECTURE_DECISIONS.md#adr-036-version-postgresql-storage-and-record-embedding-provenance).
+
+The PostgreSQL extension must be provisioned before application startup. Schema revision 1 upgrades recognized legacy types in a transaction and uses an advisory lock to serialize concurrent initialization. Invalid legacy values abort the upgrade. Source, symbols, and other evidence stay linked to their existing IDs. See [database verification](M6_READINESS.md#batch-1-postgresql-storage).
 
 RepoLens uses **PostgreSQL 16** with `pgvector` as a unified database. This eliminates the operational overhead of running a separate vector database (e.g., Pinecone/Qdrant) and graph database (e.g., Neo4j), while providing transactional consistency between repository commits, AST symbols, dependencies, and vector embeddings.
 
@@ -789,7 +797,7 @@ RepoLens features a **$10,000+ developer IDE product aesthetic** designed for hi
 
 ## 16. Observability & Telemetry
 
-RepoLens implements end-to-end tracing across HTTP requests, task queues, and Gemini LLM calls.
+The M5 baseline persists job progress and uses application and server logging. The following telemetry is planned. The [M6 roadmap](M6_READINESS.md#prioritized-implementation-batches) starts with phase timings and measurements that support the deployment gates.
 
 1. **Structured JSON Logging:** All log entries output formatted JSON with `trace_id`, `repository_id`, and `analysis_run_id`.
 2. **OpenTelemetry Tracing:** Spans track request duration through FastAPI -> Redis Queue -> Worker -> Tree-sitter -> PostgreSQL -> Gemini API.
@@ -838,7 +846,7 @@ RepoLens maintains a rigorous multi-tiered test suite:
 
 ## 19. Implementation Roadmap
 
-The project is structured into 5 realistic development milestones focused on delivering a working vertical slice as early as possible.
+Milestones 1–5 delivered the working vertical slice shown below. M6 verifies and hardens that baseline for a reproducible deployment.
 
 ```mermaid
 gantt
@@ -879,6 +887,10 @@ gantt
   - Compare two indexed commits and map Git ranges to verified definitions where supported.
   - Follow bounded, snapshot-specific consumer paths and explain heuristic review priority.
   - Review path graphs, exact source links, and report-grounded chat in the Change Impact workspace.
+- **Milestone 6: Production Readiness, Scalability and Reliability**
+  - Start with real PostgreSQL schema, migration, and end-to-end verification while preserving SQLite CI.
+  - Measure ingestion and read performance, then address resource limits, recoverable worker execution, and confirmed query bottlenecks.
+  - Verify Gemini behavior and complete the deployment and operational checks. See the [ordered roadmap and exit criteria](M6_READINESS.md#prioritized-implementation-batches).
 
 ---
 

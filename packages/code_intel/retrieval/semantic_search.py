@@ -1,11 +1,12 @@
+import asyncio
 import math
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from packages.db.models import RepositoryVersion, File, Symbol, CodeChunk
 from packages.code_intel.models import RankedChunk, EmbeddingVersionMismatchError
-from packages.code_intel.embeddings.provider import BaseEmbeddingProvider, get_embedding_provider
+from packages.code_intel.embeddings.provider import BaseEmbeddingProvider, get_embedding_provider, validate_vectors
 
 def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     """Compute cosine similarity between two float vectors."""
@@ -52,24 +53,7 @@ class SemanticSearcher:
         ver_res = await session.execute(ver_stmt)
         repo_ver = ver_res.scalar_one_or_none()
 
-        if repo_ver and repo_ver.embedding_model:
-            if (
-                repo_ver.embedding_model != active_provider.model_name
-                or (repo_ver.embedding_dimension and repo_ver.embedding_dimension != active_provider.dimension)
-            ):
-                raise EmbeddingVersionMismatchError(
-                    f"Repository embeddings were indexed with {repo_ver.embedding_model} (dim {repo_ver.embedding_dimension}), "
-                    f"which does not match active configuration {active_provider.model_name} (dim {active_provider.dimension}). Re-indexing required.",
-                    stored_model=repo_ver.embedding_model,
-                    stored_dim=repo_ver.embedding_dimension,
-                    current_model=active_provider.model_name,
-                    current_dim=active_provider.dimension,
-                )
-
-        # 2. Generate Query Vector Embedding with standardized task formatting
-        query_vec = active_provider.embed_query(cleaned_query)
-
-        # 3. Fetch candidate files
+        # Fetch candidate files
         file_stmt = select(File).where(File.repository_version_id == repository_version_id)
         if file_filter:
             file_stmt = file_stmt.where(File.path == file_filter)
@@ -85,13 +69,32 @@ class SemanticSearcher:
             return []
 
         # 4. Query code chunks
-        chunk_stmt = select(CodeChunk).where(CodeChunk.file_id.in_(file_ids))
+        chunk_stmt = select(CodeChunk).where(CodeChunk.file_id.in_(file_ids), CodeChunk.embedding.is_not(None))
         chunk_res = await session.execute(chunk_stmt)
         all_chunks = chunk_res.scalars().all()
 
         if not all_chunks:
             return []
 
+        expected = (active_provider.provider_id, active_provider.model_name, active_provider.dimension)
+        if (
+            repo_ver is None or (repo_ver.embedding_provider, repo_ver.embedding_model, repo_ver.embedding_dimension) != expected
+            or any(
+                (chunk.embedding_provider, chunk.embedding_model, chunk.embedding_dimension) != expected
+                or len(chunk.embedding) != active_provider.dimension
+                for chunk in all_chunks
+            )
+        ):
+            raise EmbeddingVersionMismatchError(
+                "Repository embedding provider, model or dimension is unknown or incompatible. Re-indexing required.",
+                stored_model=repo_ver.embedding_model if repo_ver else None,
+                stored_dim=repo_ver.embedding_dimension if repo_ver else None,
+                current_model=active_provider.model_name,
+                current_dim=active_provider.dimension,
+            )
+
+        query_vec = await asyncio.to_thread(active_provider.embed_query, cleaned_query)
+        validate_vectors([query_vec], 1, active_provider.dimension)
         # 5. Fetch all symbol kinds for chunks
         sym_ids = [c.symbol_id for c in all_chunks if c.symbol_id]
         sym_kind_map = {}

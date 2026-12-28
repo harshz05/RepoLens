@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.db.session import init_db, AsyncSessionLocal
 from packages.db.models import Repository, RepositoryVersion, File, Symbol, CodeChunk
 from packages.code_intel.models import RankedChunk, GraphContextSummary
+from packages.code_intel.embeddings.provider import get_embedding_provider
 from packages.code_intel.rag.prompt_builder import PromptBuilder
 from packages.code_intel.rag.citation_validator import CitationValidator
 from packages.code_intel.rag.service import CodebaseRAGService
@@ -111,6 +112,7 @@ async def test_citation_validator():
 
 @pytest.mark.asyncio
 async def test_codebase_rag_service_chat():
+    provider = get_embedding_provider(dimension=768)
     await init_db()
     suffix = uuid.uuid4().hex[:8]
 
@@ -129,8 +131,9 @@ async def test_codebase_rag_service_chat():
             commit_hash="rag123",
             branch="main",
             status="COMPLETED",
-            embedding_model="models/gemini-embedding-2",
+            embedding_model=provider.model_name,
             embedding_dimension=768,
+            embedding_provider=provider.provider_id,
         )
         session.add(ver)
         await session.flush()
@@ -159,8 +162,6 @@ async def test_codebase_rag_service_chat():
         session.add(sym)
         await session.flush()
 
-        from packages.code_intel.embeddings.provider import get_embedding_provider
-        provider = get_embedding_provider(dimension=768)
 
         chunk_content = "def authenticate(user: str, token: str) -> bool:\n    return True"
         chunk = CodeChunk(
@@ -174,6 +175,7 @@ async def test_codebase_rag_service_chat():
             token_count=15,
             embedding_model=provider.model_name,
             embedding_dimension=provider.dimension,
+            embedding_provider=provider.provider_id,
             embedding=provider.embed_document("core/auth.py | Func: authenticate", chunk_content),
         )
         session.add(chunk)

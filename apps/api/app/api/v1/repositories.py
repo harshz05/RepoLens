@@ -40,7 +40,7 @@ from services.worker.ingestion_worker import (
 from services.worker.audit_worker import run_audit_pipeline
 from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
 from packages.code_intel.rag.service import CodebaseRAGService
-from packages.code_intel.embeddings.provider import get_embedding_provider
+from packages.code_intel.embeddings.provider import EmbeddingProviderError, get_embedding_provider
 from apps.api.app.schemas import (
     IngestRepositoryRequest,
     IngestRepositoryResponse,
@@ -692,6 +692,8 @@ async def search_repository(
             kind_filter=payload.kind,
             expand_graph_context=True,
         )
+    except EmbeddingProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -746,6 +748,8 @@ async def chat_with_repository(
         )
     except ValueError as val_err:
         raise HTTPException(status_code=404, detail=str(val_err))
+    except EmbeddingProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -929,7 +933,10 @@ async def reindex_repository(
         raise HTTPException(status_code=400, detail="No analyzed version found to reindex")
 
     provider = get_embedding_provider()
-    count = await reindex_repository_version(latest_ver.id, db)
+    try:
+        count = await reindex_repository_version(latest_ver.id, db, provider=provider)
+    except EmbeddingProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return ReindexResponse(
         repository_id=repo.id,

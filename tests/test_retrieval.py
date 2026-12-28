@@ -31,8 +31,9 @@ async def test_multi_signal_retrieval_and_hybrid_rrf():
             commit_hash="retrieval123",
             branch="main",
             status="COMPLETED",
-            embedding_model="models/gemini-embedding-2",
+            embedding_model=provider.model_name,
             embedding_dimension=768,
+            embedding_provider=provider.provider_id,
         )
         session.add(ver)
         await session.flush()
@@ -76,6 +77,7 @@ async def test_multi_signal_retrieval_and_hybrid_rrf():
             token_count=30,
             embedding_model=provider.model_name,
             embedding_dimension=provider.dimension,
+            embedding_provider=provider.provider_id,
             embedding=provider.embed_document("services/auth_service.py | Symbol: AuthService", chunk_auth_content),
         )
         session.add(chunk_auth)
@@ -119,6 +121,7 @@ async def test_multi_signal_retrieval_and_hybrid_rrf():
             token_count=25,
             embedding_model=provider.model_name,
             embedding_dimension=provider.dimension,
+            embedding_provider=provider.provider_id,
             embedding=provider.embed_document("services/billing_service.py | Func: process_payment", chunk_bill_content),
         )
         session.add(chunk_bill)

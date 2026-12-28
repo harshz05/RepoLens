@@ -50,6 +50,9 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-033: Compare Git Trees and Bind Evidence to Indexed Snapshots](#adr-033-compare-git-trees-and-bind-evidence-to-indexed-snapshots)
 - [ADR-034: Traverse Recorded Consumers and Rank Review Priority](#adr-034-traverse-recorded-consumers-and-rank-review-priority)
 
+### Milestone 6: Production readiness
+- [ADR-036: Version PostgreSQL Storage and Record Embedding Provenance](#adr-036-version-postgresql-storage-and-record-embedding-provenance)
+
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
 - [Milestone 3 Technical Debt / Known Limitations](#milestone-3-technical-debt--known-limitations)
@@ -628,6 +631,21 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Reconsider when** — Reviews routinely need multiple explicit paths per question, durable discussion history, or stronger checks that each claim follows from its citations.
 - **Interview explanation** — “The model explains evidence selected from an existing report. The server verifies each location before calling the provider and resolves the returned IDs back to the exact snapshot and source lines. If that check fails, the UI receives a summary built directly from the report.”
 - **Release verification** — For a path-focused answer, fallback Git ranges must belong to one of the path roots in the same snapshot. A pure rename can have indexed definition and dependency citations without an edited line. The summary labels its file-level evidence explicitly.
+
+---
+
+## Milestone 6 Decisions
+
+### ADR-036: Version PostgreSQL Storage and Record Embedding Provenance
+
+- **Status** — Implemented in Batch 1. Verification results are tracked in the [M6 release record](M6_READINESS.md#batch-1-postgresql-storage).
+- **Context** — PostgreSQL previously fell back to a text column if the optional adapter was missing. The same configured model name could describe hosted and deterministic vectors. Startup also attempted DDL without a PostgreSQL schema revision.
+- **Decision** — Require the vector extension and use the SQLAlchemy pgvector adapter. Use a dimensionless native vector column with a check against each row's dimension. Keep SQLite JSON text. Record provider, model, and dimension on snapshots and chunks, and check the complete identity before semantic search. Select deterministic mode explicitly when no key is configured. An unsuccessful hosted embedding batch fails the operation.
+- **Migration** — Use a small ordered revision for the fresh and known legacy shapes. Take a transaction-scoped advisory lock, convert valid legacy text or fixed-dimension vectors, verify dimensions, preserve primary and foreign keys, and record the revision only after the work succeeds. An extension administrator provisions `vector` separately. A migration role can run the bootstrap before the ordinary application role starts.
+- **Alternatives considered** — A fixed-dimension column binds every snapshot to one dimension and would require a rewrite when the configured dimension changes. Keeping text postpones native validation. Alembic offers a broader revision and branching framework, while this batch has one PostgreSQL revision, an existing SQLite bootstrap, and no migration dependency. Revisit the runner when additional independent revisions or operational rollback requirements appear.
+- **Trade-offs and limits** — PostgreSQL's vector representation uses float32. Converting a large text column can rewrite it and hold locks, so plan a maintenance window and backup. Legacy provider fields remain null until reindex because existing metadata cannot establish which service produced the values. Future vector indexes will need a dimension-specific strategy. This batch keeps Python-side ranking.
+- **Implementation** — [PostgreSQL migration](../packages/db/postgres_migration.py) · [Models](../packages/db/models.py) · [Provider](../packages/code_intel/embeddings/provider.py) · [Retrieval](../packages/code_intel/retrieval/semantic_search.py) · [Validation](../tests/test_postgres_storage.py)
+- **Interview explanation** — “A model name and a vector length do not establish a shared embedding space. We record the producer and validate it at retrieval. PostgreSQL enforces per-row dimensions, and a transactional revision moves legacy data in place without changing evidence IDs.”
 
 ---
 

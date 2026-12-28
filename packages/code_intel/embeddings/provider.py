@@ -2,13 +2,30 @@ import os
 import re
 import math
 import hashlib
-import asyncio
+import time
 import httpx
 from abc import ABC, abstractmethod
 from typing import List, Tuple, Optional
 
 EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "models/gemini-embedding-2")
 EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", "768"))
+LOCAL_EMBEDDING_MODEL = "repolens/deterministic-token-hash-v1"
+MAX_EMBEDDING_DIMENSION = 16_000
+
+
+class EmbeddingProviderError(RuntimeError):
+    """An embedding request failed or produced an unusable vector set."""
+
+
+def validate_vectors(vectors: List[List[float]], count: int, dimension: int) -> None:
+    if len(vectors) != count or any(
+        not isinstance(vector, list) or len(vector) != dimension or any(
+            type(value) not in (int, float) or not -3.4028234663852886e38 <= value <= 3.4028234663852886e38
+            for value in vector
+        )
+        for vector in vectors
+    ):
+        raise EmbeddingProviderError("Embedding provider returned an invalid vector set")
 
 def normalize_l2(vector: List[float]) -> List[float]:
     """L2-normalize a vector to unit length."""
@@ -24,8 +41,15 @@ class BaseEmbeddingProvider(ABC):
     """
 
     def __init__(self, model_name: str = EMBEDDING_MODEL_NAME, dimension: int = EMBEDDING_DIMENSION):
+        if not 1 <= dimension <= MAX_EMBEDDING_DIMENSION:
+            raise ValueError(f"Embedding dimension must be between 1 and {MAX_EMBEDDING_DIMENSION}")
         self._model_name = model_name
         self._dimension = dimension
+
+    @property
+    @abstractmethod
+    def provider_id(self) -> str:
+        """Identify the embedding space's provider independently of its configured model."""
 
     @property
     def model_name(self) -> str:
@@ -49,14 +73,12 @@ class BaseEmbeddingProvider(ABC):
     def embed_query(self, query: str) -> List[float]:
         """Embed a natural language or code query with standardized task prefix."""
         formatted = self.format_query(query)
-        results = self._embed_formatted_batch([formatted])
-        return results[0] if results else [0.0] * self._dimension
+        return self._embed_checked([formatted])[0]
 
     def embed_document(self, title: str, content: str) -> List[float]:
         """Embed a single document chunk with structured title metadata."""
         formatted = self.format_document(title, content)
-        results = self._embed_formatted_batch([formatted])
-        return results[0] if results else [0.0] * self._dimension
+        return self._embed_checked([formatted])[0]
 
     def embed_documents(self, items: List[Tuple[str, str]]) -> List[List[float]]:
         """
@@ -65,7 +87,12 @@ class BaseEmbeddingProvider(ABC):
         if not items:
             return []
         formatted_list = [self.format_document(t, c) for t, c in items]
-        return self._embed_formatted_batch(formatted_list)
+        return self._embed_checked(formatted_list)
+
+    def _embed_checked(self, formatted_texts: List[str]) -> List[List[float]]:
+        vectors = self._embed_formatted_batch(formatted_texts)
+        validate_vectors(vectors, len(formatted_texts), self.dimension)
+        return vectors
 
     @abstractmethod
     def _embed_formatted_batch(self, formatted_texts: List[str]) -> List[List[float]]:
@@ -81,13 +108,14 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
 
     BATCH_SIZE: int = 64
     MAX_RETRIES: int = 4
+    provider_id = "gemini"
 
     def __init__(self, api_key: str, model_name: str = EMBEDDING_MODEL_NAME, dimension: int = EMBEDDING_DIMENSION):
         super().__init__(model_name, dimension)
         self.api_key = api_key
         # Clean model name for REST endpoint if prefixed with models/
         clean_model = model_name if not model_name.startswith("models/") else model_name[len("models/"):]
-        self.endpoint_url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:batchEmbedContents?key={self.api_key}"
+        self.endpoint_url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:batchEmbedContents"
 
     def _embed_formatted_batch(self, formatted_texts: List[str]) -> List[List[float]]:
         all_embeddings: List[List[float]] = []
@@ -115,40 +143,25 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
         return all_embeddings
 
     def _execute_request_with_retry(self, payload: dict, expected_count: int) -> List[List[float]]:
-        backoff = 1.0
         for attempt in range(self.MAX_RETRIES):
             try:
                 with httpx.Client(timeout=30.0) as client:
-                    resp = client.post(self.endpoint_url, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        embeddings = []
-                        for emb_obj in data.get("embeddings", []):
-                            values = emb_obj.get("values", [])
-                            # Ensure dimension length and normalize
-                            if len(values) > self.dimension:
-                                values = values[:self.dimension]
-                            elif len(values) < self.dimension:
-                                values = values + [0.0] * (self.dimension - len(values))
-                            embeddings.append(normalize_l2(values))
-                        if len(embeddings) == expected_count:
-                            return embeddings
-                    elif resp.status_code in (429, 503):
-                        # Rate limit or temporary service overload
-                        import time
-                        time.sleep(backoff)
-                        backoff *= 2.0
-                    else:
-                        break
-            except Exception:
-                import time
-                time.sleep(backoff)
-                backoff *= 2.0
-
-        # Fallback to local deterministic vectors if API fails after retries
-        local_fallback = DeterministicLocalEmbeddingProvider(self.model_name, self.dimension)
-        texts = [r["content"]["parts"][0]["text"] for r in payload["requests"]]
-        return local_fallback._embed_formatted_batch(texts)
+                    resp = client.post(self.endpoint_url, json=payload, headers={"x-goog-api-key": self.api_key})
+            except httpx.RequestError:
+                resp = None
+            if resp is not None:
+                if resp.status_code == 200:
+                    try:
+                        vectors = [item["values"] for item in resp.json()["embeddings"]]
+                    except (ValueError, KeyError, TypeError):
+                        raise EmbeddingProviderError("Gemini returned malformed embeddings") from None
+                    validate_vectors(vectors, expected_count, self.dimension)
+                    return [normalize_l2(vector) for vector in vectors]
+                if resp.status_code not in (429, 503):
+                    raise EmbeddingProviderError(f"Gemini embedding request failed (HTTP {resp.status_code})")
+            if attempt + 1 < self.MAX_RETRIES:
+                time.sleep(2 ** attempt)
+        raise EmbeddingProviderError("Gemini embedding request failed after retries")
 
 
 class DeterministicLocalEmbeddingProvider(BaseEmbeddingProvider):
@@ -156,6 +169,10 @@ class DeterministicLocalEmbeddingProvider(BaseEmbeddingProvider):
     Deterministic, zero-dependency local embedding provider for testing and offline CI.
     Generates normalized float vectors of configured dimension using SHA-256 + token frequency hashing.
     """
+    provider_id = "deterministic"
+
+    def __init__(self, model_name: str = LOCAL_EMBEDDING_MODEL, dimension: int = EMBEDDING_DIMENSION):
+        super().__init__(model_name, dimension)
 
     def _embed_formatted_batch(self, formatted_texts: List[str]) -> List[List[float]]:
         results: List[List[float]] = []
@@ -201,9 +218,9 @@ def get_embedding_provider(
     Returns GeminiEmbeddingProvider if GEMINI_API_KEY is present, else DeterministicLocalEmbeddingProvider.
     """
     m_name = model_name or os.getenv("EMBEDDING_MODEL_NAME", EMBEDDING_MODEL_NAME)
-    d_dim = dimension or int(os.getenv("EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION)))
+    d_dim = int(os.getenv("EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION))) if dimension is None else dimension
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
 
     if api_key:
         return GeminiEmbeddingProvider(api_key=api_key, model_name=m_name, dimension=d_dim)
-    return DeterministicLocalEmbeddingProvider(model_name=m_name, dimension=d_dim)
+    return DeterministicLocalEmbeddingProvider(dimension=d_dim)

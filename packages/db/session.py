@@ -1,9 +1,10 @@
 import os
 from typing import AsyncGenerator
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy import Connection, inspect
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, AsyncSession, async_sessionmaker
 from packages.db.models import Base
 from packages.db.snapshot_migration import allow_repeat_snapshots
+from packages.db.postgres_migration import migrate_postgres
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./repolens_dev.db")
 
@@ -28,36 +29,42 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 async def init_db() -> None:
-    """Initialize database tables and vector extensions if PostgreSQL."""
-    async with engine.begin() as conn:
+    await initialize_database(engine)
+
+
+async def initialize_database(database_engine: AsyncEngine) -> None:
+    async with database_engine.begin() as conn:
         if conn.dialect.name == "sqlite":
             # SQLite's legacy driver mode otherwise leaves initial DDL outside the transaction.
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if conn.dialect.name == "postgresql":
-            try:
-                async with conn.begin_nested():
-                    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
-            except Exception:
-                pass
+            await conn.run_sync(migrate_postgres)
+            return
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "sqlite":
+            await conn.run_sync(_upgrade_sqlite)
 
-        # Ensure SQLite has newly added columns if existing DB file was present
-        if "sqlite" in DATABASE_URL:
-            for col_stmt in [
-                "ALTER TABLE repository_versions ADD COLUMN embedding_model VARCHAR(100);",
-                "ALTER TABLE repository_versions ADD COLUMN embedding_dimension INTEGER;",
-                "ALTER TABLE code_chunks ADD COLUMN symbol_fqn TEXT;",
-                "ALTER TABLE code_chunks ADD COLUMN language VARCHAR(50) DEFAULT '';",
-                "ALTER TABLE code_chunks ADD COLUMN embedding_model VARCHAR(100);",
-                "ALTER TABLE code_chunks ADD COLUMN embedding_dimension INTEGER;",
-                "ALTER TABLE code_chunks ADD COLUMN embedding TEXT;",
-                "ALTER TABLE symbols ADD COLUMN metadata_json TEXT;",
-            ]:
-                try:
-                    await conn.execute(text(col_stmt))
-                except Exception:
-                    pass
-        await conn.run_sync(allow_repeat_snapshots)
+
+def _upgrade_sqlite(connection: Connection) -> None:
+    columns_by_table = {
+        "repository_versions": (
+            ("embedding_model", "VARCHAR(100)"), ("embedding_dimension", "INTEGER"),
+            ("embedding_provider", "VARCHAR(32)"),
+        ),
+        "code_chunks": (
+            ("symbol_fqn", "TEXT"), ("language", "VARCHAR(50) DEFAULT ''"),
+            ("embedding_model", "VARCHAR(100)"), ("embedding_dimension", "INTEGER"),
+            ("embedding_provider", "VARCHAR(32)"), ("embedding", "TEXT"),
+        ),
+        "symbols": (("metadata_json", "TEXT"),),
+    }
+    inspector = inspect(connection)
+    for table, additions in columns_by_table.items():
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name, definition in additions:
+            if name not in existing:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    allow_repeat_snapshots(connection)
 
 async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
     """Dependency for obtaining async DB sessions."""

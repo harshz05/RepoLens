@@ -9,10 +9,7 @@ from sqlalchemy import (
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-try:
-    from pgvector.sqlalchemy import Vector as PGVector
-except ImportError:
-    PGVector = None
+from pgvector.sqlalchemy import Vector as PGVector
 
 class Base(DeclarativeBase):
     pass
@@ -26,26 +23,22 @@ def utc_now() -> datetime:
 class VectorType(TypeDecorator):
     """
     Dialect-agnostic vector type.
-    In PostgreSQL: maps to pgvector.sqlalchemy.Vector(dim).
+    In PostgreSQL: native vector. Dimensions are enforced against row metadata.
     In SQLite: maps to Text (storing JSON serialized list of floats) with automatic conversion.
     """
     impl = Text
     cache_ok = True
 
-    def __init__(self, dim: int = 768, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.dim = dim
-
     def load_dialect_impl(self, dialect):
-        if dialect.name == "postgresql" and PGVector is not None:
-            return dialect.type_descriptor(PGVector(self.dim))
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(PGVector())
         return dialect.type_descriptor(Text())
 
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
         if isinstance(value, (list, tuple)):
-            if dialect.name == "postgresql" and PGVector is not None:
+            if dialect.name == "postgresql":
                 return value
             return json.dumps(list(value))
         return value
@@ -54,16 +47,10 @@ class VectorType(TypeDecorator):
         if value is None:
             return None
         if isinstance(value, str):
-            try:
-                return json.loads(value)
-            except Exception:
-                cleaned = value.strip("[]")
-                if cleaned:
-                    return [float(x) for x in cleaned.split(",") if x.strip()]
-                return []
+            return json.loads(value)
         if isinstance(value, (list, tuple)):
             return list(value)
-        return value
+        return value.tolist()
 
 class User(Base):
     __tablename__ = "users"
@@ -110,6 +97,7 @@ class RepositoryVersion(Base):
     status: Mapped[str] = mapped_column(String(50), default="PENDING", nullable=False)  # PENDING, IN_PROGRESS, COMPLETED, FAILED
     embedding_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     embedding_dimension: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    embedding_provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
     repository: Mapped["Repository"] = relationship("Repository", back_populates="versions")
     analysis_runs: Mapped[List["AnalysisRun"]] = relationship("AnalysisRun", back_populates="repository_version", cascade="all, delete-orphan")
@@ -241,7 +229,8 @@ class CodeChunk(Base):
     token_count: Mapped[int] = mapped_column(Integer, nullable=False)
     embedding_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     embedding_dimension: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    embedding: Mapped[Optional[List[float]]] = mapped_column(VectorType(dim=768), nullable=True)
+    embedding_provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    embedding: Mapped[Optional[List[float]]] = mapped_column(VectorType(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     file: Mapped["File"] = relationship("File", back_populates="code_chunks")

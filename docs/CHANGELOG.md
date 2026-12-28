@@ -2,6 +2,11 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M6 Batch 1 — PostgreSQL storage
+
+- Add PostgreSQL schema revision 1 and a disposable PostgreSQL 16 CI job for native vector, legacy upgrade, and publication tests.
+- Record embedding provider, model, and dimension. Keep deterministic vectors separate from Gemini and leave legacy provenance unknown until reindex.
+
 ## M5 — Indexed commit comparison and change impact
 
 - Index a full Git commit SHA and compare two completed snapshots. Report file status, rename similarity, real changed ranges, and symbol changes backed by matching indexed source.

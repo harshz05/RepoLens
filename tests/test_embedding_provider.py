@@ -1,9 +1,12 @@
 import math
 import pytest
+import httpx
+from unittest.mock import patch
 from packages.code_intel.embeddings.provider import (
     BaseEmbeddingProvider,
     DeterministicLocalEmbeddingProvider,
     GeminiEmbeddingProvider,
+    EmbeddingProviderError,
     get_embedding_provider,
     normalize_l2,
 )
@@ -58,7 +61,33 @@ def test_batch_document_embedding():
     assert len(vectors[0]) == 768
     assert len(vectors[1]) == 768
 
-def test_get_embedding_provider_factory():
-    provider = get_embedding_provider(dimension=768)
+def test_get_embedding_provider_factory(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    provider = get_embedding_provider(model_name="models/gemini-embedding-2", dimension=768)
     assert isinstance(provider, BaseEmbeddingProvider)
     assert provider.dimension == 768
+    assert provider.provider_id == "deterministic"
+    assert provider.model_name.startswith("repolens/deterministic-")
+
+
+@pytest.mark.parametrize("values", [[0.5], [0.5, 0.5, 0.5], [float("nan"), 1], [True, 1]])
+def test_gemini_rejects_invalid_vectors(values):
+    provider = GeminiEmbeddingProvider("unused", dimension=2)
+    with patch("httpx.Client.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"embeddings": [{"values": values}]}
+        with pytest.raises(EmbeddingProviderError, match="invalid vector set"):
+            provider.embed_query("entrypoint")
+
+
+def test_gemini_outage_cannot_return_mislabeled_local_vectors():
+    provider = GeminiEmbeddingProvider("unused", dimension=2)
+    provider.BATCH_SIZE = 1
+    with patch("httpx.Client.post") as post, patch("time.sleep"):
+        post.side_effect = [
+            httpx.Response(200, json={"embeddings": [{"values": [1, 0]}]}),
+            *[httpx.Response(503)] * provider.MAX_RETRIES,
+        ]
+        with pytest.raises(EmbeddingProviderError, match="failed after retries"):
+            provider.embed_documents([("a", "one"), ("b", "two")])
+        assert post.call_count == 1 + provider.MAX_RETRIES

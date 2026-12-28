@@ -6,7 +6,9 @@ from sqlalchemy import select
 from packages.db.session import init_db, AsyncSessionLocal
 from packages.db.models import Repository, RepositoryVersion, File, CodeChunk
 from packages.code_intel.models import EmbeddingVersionMismatchError
-from packages.code_intel.embeddings.provider import DeterministicLocalEmbeddingProvider
+from packages.code_intel.embeddings.provider import (
+    DeterministicLocalEmbeddingProvider, EmbeddingProviderError, GeminiEmbeddingProvider,
+)
 from packages.code_intel.retrieval.semantic_search import SemanticSearcher
 from services.worker.ingestion_worker import reindex_repository_version
 
@@ -63,8 +65,7 @@ async def test_embedding_version_mismatch_detection():
         session.add(chunk)
         await session.commit()
 
-        # Active provider uses gemini-embedding-2 (dim 768)
-        active_provider = DeterministicLocalEmbeddingProvider(model_name="models/gemini-embedding-2", dimension=768)
+        active_provider = DeterministicLocalEmbeddingProvider(dimension=768)
 
         # Searching with mismatched active provider must raise EmbeddingVersionMismatchError
         with pytest.raises(EmbeddingVersionMismatchError) as exc_info:
@@ -77,7 +78,16 @@ async def test_embedding_version_mismatch_detection():
 
         assert "Re-indexing required" in str(exc_info.value)
         assert exc_info.value.stored_model == "models/legacy-old-model"
-        assert exc_info.value.current_model == "models/gemini-embedding-2"
+        assert exc_info.value.current_model == active_provider.model_name
+
+        class IncompleteProvider(DeterministicLocalEmbeddingProvider):
+            def embed_documents(self, items):
+                return []
+
+        with pytest.raises(EmbeddingProviderError, match="invalid vector set"):
+            await reindex_repository_version(ver.id, session, IncompleteProvider())
+        assert ver.embedding_provider is None and chunk.embedding_provider is None
+        assert chunk.embedding == [0.1] * 512
 
         # Now test re-indexing the version
         reindexed_count = await reindex_repository_version(ver.id, session)
@@ -88,8 +98,16 @@ async def test_embedding_version_mismatch_detection():
         ver_res = await session.execute(ver_stmt)
         updated_ver = ver_res.scalar_one()
 
-        assert updated_ver.embedding_model == "models/gemini-embedding-2"
+        assert updated_ver.embedding_model == active_provider.model_name
         assert updated_ver.embedding_dimension == 768
+        assert updated_ver.embedding_provider == chunk.embedding_provider == "deterministic"
+
+        # Dimensions and model name alone cannot make two providers compatible.
+        with pytest.raises(EmbeddingVersionMismatchError, match="Re-indexing required"):
+            await SemanticSearcher.search(
+                session, ver.id, "run application",
+                provider=GeminiEmbeddingProvider("unused", model_name=active_provider.model_name, dimension=768),
+            )
 
         # Searching now succeeds without raising error
         results = await SemanticSearcher.search(

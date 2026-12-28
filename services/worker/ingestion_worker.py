@@ -16,7 +16,7 @@ from packages.db.models import (
     RepositoryVersion, Symbol, generate_uuid_str,
 )
 from packages.code_intel.chunking.chunker import ASTAwareChunker
-from packages.code_intel.embeddings.provider import get_embedding_provider
+from packages.code_intel.embeddings.provider import BaseEmbeddingProvider, get_embedding_provider, validate_vectors
 from packages.code_intel.file_filter import scan_repository_files
 from packages.code_intel.parsers.registry import parser_registry
 from packages.code_intel.graph.builder import DependencyGraphBuilder
@@ -207,8 +207,7 @@ async def run_ingestion_pipeline(
         vectors = await asyncio.to_thread(
             provider.embed_documents, [(chunk.metadata_title, chunk.content) for chunk in chunks],
         )
-        if len(vectors) != len(chunks) or any(len(vector) != provider.dimension for vector in vectors):
-            raise RuntimeError("Embedding provider returned an incomplete index")
+        validate_vectors(vectors, len(chunks), provider.dimension)
 
         await emit_progress(session, run, "FINALIZING", 95.0, "Publishing repository snapshot...")
         session.add_all(files)
@@ -222,7 +221,8 @@ async def run_ingestion_pipeline(
                 file_id=file_ids[chunk.file_path], symbol_id=chunk.symbol_id, symbol_fqn=chunk.symbol_fqn,
                 language=chunk.language, start_line=chunk.start_line, end_line=chunk.end_line,
                 content=chunk.content, token_count=chunk.token_count,
-                embedding_model=provider.model_name, embedding_dimension=provider.dimension, embedding=vector,
+                embedding_model=provider.model_name, embedding_dimension=provider.dimension,
+                embedding_provider=provider.provider_id, embedding=vector,
             )
             for chunk, vector in zip(chunks, vectors, strict=True)
         ])
@@ -232,6 +232,7 @@ async def run_ingestion_pipeline(
         version.processed_at = now
         version.embedding_model = provider.model_name
         version.embedding_dimension = provider.dimension
+        version.embedding_provider = provider.provider_id
         run.status = "COMPLETED"
         run.completed_at = now
         await emit_progress(
@@ -260,12 +261,14 @@ async def run_ingestion_pipeline(
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-async def reindex_repository_version(version_id: str, session: AsyncSession) -> int:
+async def reindex_repository_version(
+    version_id: str, session: AsyncSession, provider: BaseEmbeddingProvider | None = None,
+) -> int:
     """
     Re-index all CodeChunks for an existing repository version with active embedding provider.
     Used when embedding model or dimensionality changes.
     """
-    provider = get_embedding_provider()
+    provider = provider or get_embedding_provider()
 
     ver_stmt = select(RepositoryVersion).where(RepositoryVersion.id == version_id)
     ver_res = await session.execute(ver_stmt)
@@ -288,15 +291,16 @@ async def reindex_repository_version(version_id: str, session: AsyncSession) -> 
 
     # Build doc items
     doc_items = [(f"Chunk {c.id} | {c.symbol_fqn or 'code'}", c.content) for c in chunks]
-    embeddings = provider.embed_documents(doc_items)
-
-    for idx, c in enumerate(chunks):
-        if idx < len(embeddings):
-            c.embedding = embeddings[idx]
-            c.embedding_model = provider.model_name
-            c.embedding_dimension = provider.dimension
+    embeddings = await asyncio.to_thread(provider.embed_documents, doc_items)
+    validate_vectors(embeddings, len(chunks), provider.dimension)
+    for chunk, embedding in zip(chunks, embeddings, strict=True):
+        chunk.embedding = embedding
+        chunk.embedding_model = provider.model_name
+        chunk.embedding_dimension = provider.dimension
+        chunk.embedding_provider = provider.provider_id
 
     version.embedding_model = provider.model_name
     version.embedding_dimension = provider.dimension
+    version.embedding_provider = provider.provider_id
     await session.commit()
     return len(chunks)

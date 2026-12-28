@@ -136,6 +136,7 @@ export const AuthDashboard = () => {
                 status="COMPLETED",
                 embedding_model=provider.model_name,
                 embedding_dimension=provider.dimension,
+                embedding_provider=provider.provider_id,
             )
             session.add(ver)
             await session.flush()
@@ -231,6 +232,7 @@ export const AuthDashboard = () => {
                     token_count=c.token_count,
                     embedding_model=provider.model_name,
                     embedding_dimension=provider.dimension,
+                    embedding_provider=provider.provider_id,
                     embedding=embeddings[idx],
                 )
                 session.add(chunk_rec)
