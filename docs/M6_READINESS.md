@@ -8,7 +8,7 @@ The live M5 comparisons recorded 4,535 ms cold and 130 ms cached for Flask, and 
 
 This audit inspected source and test configuration, checked GitHub, and compiled one local SQLAlchemy schema without connecting to a database. It did not rerun the release suites or start the application. The shell had `asyncpg` but no importable `pgvector` Python package, no Docker or `psql` command, no exported `DATABASE_URL` or `GEMINI_API_KEY`, and no reported listener on port 5432. No existing database was opened.
 
-## Current implementation and gaps
+## M5 implementation and gaps at audit time
 
 ### PostgreSQL, vectors, and migrations
 
@@ -77,6 +77,21 @@ docker stop repolens-pg-test
 ```
 
 Wait for `pg_isready` to succeed before running pytest. For a non-test deployment, provision `CREATE EXTENSION vector;` with the administrative role and run `python -c "import asyncio; from packages.db.session import init_db; asyncio.run(init_db())"` with the migration role and the target `DATABASE_URL`. Run schema changes during maintenance and take a backup first. Use the application role after initialization. Backup and restore, deployment role grants, full browser smoke on PostgreSQL, and live Gemini are separate checks.
+
+### Verification results
+
+[GitHub Actions run 52263960631](https://github.com/harshz05/RepoLens/actions/runs/52263960631) passed on implementation commit `ed1dadd`. The branch is `m6/postgres-storage`.
+
+| Environment | Command | Actual result |
+| --- | --- | --- |
+| Local Windows, Python 3.12.4, SQLite 3.45.3, Python pgvector 0.4.2 | `python -B -m pytest -p no:cacheprovider -p asyncio -q` with `DATABASE_URL=sqlite+aiosqlite:///:memory:`, empty `GEMINI_API_KEY`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` | 123 passed, six PostgreSQL cases skipped, 36.66 s |
+| Hosted Ubuntu, file-backed SQLite | `python -m pytest -q` with the workflow's SQLite URL | 123 passed, six PostgreSQL cases skipped, 3.54 s |
+| Hosted Ubuntu, **PostgreSQL 16.14** with **pgvector 0.8.2** | `python -m pytest -q -s tests/test_postgres_storage.py` with the service's `REPOLENS_PG_TEST_URL` | Six passed, 1.86 s |
+| Hosted Ubuntu, frontend | `npm ci`, `npm run build`, `npx tsc --noEmit --incremental false`, and `npm run test:e2e` with installed Chromium | Job passed |
+
+The PostgreSQL tests verified failure when the extension was unavailable on the search path, concurrent fresh startup, the actual native column type, vector dimensions and round-trip values, and provider/model metadata. They upgraded a populated legacy text schema twice and verified that the linked repository, snapshot, file, source, symbol, and chunk survived. Invalid encoding and inconsistent dimensions each rolled back the attempted upgrade. The concurrent publication test verified that a reader saw the previous completed snapshot while two writers held uncommitted evidence, then saw one published snapshot after the other rolled back. The API rejected evidence access through an unrelated repository.
+
+Initial local runs failed because a test fixture referenced its provider factory before a function-local import. Moving the import fixed the fixture. The final local and hosted test paths passed. The requested Batch 1 exit criteria are met for the tested PostgreSQL fixture and SQLite baseline.
 
 ### Interview notes for the audit
 
