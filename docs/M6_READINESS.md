@@ -93,6 +93,12 @@ The PostgreSQL tests verified failure when the extension was unavailable on the 
 
 Initial local runs failed because a test fixture referenced its provider factory before a function-local import. Moving the import fixed the fixture. The final local and hosted test paths passed. The requested Batch 1 exit criteria are met for the tested PostgreSQL fixture and SQLite baseline.
 
+## Batch 2 performance and resource limits
+
+Batch 2 meets its exit criteria. Serial baseline and final runs cover ingestion, repository detail, semantic ranking, graph API and Chrome rendering, and change impact. The 5,000-file boundary and 5,001-file rejection were exercised. The repository-detail evidence matched at every compared size, and the same-snapshot graph comparison retained byte-identical responses while reducing median cursor-path latency. Local SQLite, TypeScript, Next.js, and Chrome checks passed. Hosted SQLite, PostgreSQL 16 with pgvector, and frontend checks passed on `25b4ddd`. [Batch 2 performance validation](M6_PERFORMANCE.md) · [Hosted CI](https://github.com/harshz05/RepoLens/actions/runs/52333151916)
+
+The evidence covers single-process ingestion on the measured laptop, graph previews on the measured browser, and database compatibility in the hosted fixture. PostgreSQL throughput and query plans, peak resource use under concurrent jobs, and live Gemini latency and retrieval quality remain unmeasured. Repository detail still serializes the complete indexed file and symbol list.
+
 ### Interview notes for the audit
 
 - **Atomic publication and recovery solve different problems.** A transaction protects readers from a partial index. Persisted inputs and recoverable claims address a worker disappearing after the request has completed. Demonstrate each by killing the process at different points while an older, readable snapshot exists.

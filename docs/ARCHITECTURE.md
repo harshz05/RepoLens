@@ -892,6 +892,8 @@ gantt
   - Measure ingestion and read performance, then address resource limits, recoverable worker execution, and confirmed query bottlenecks.
   - Verify Gemini behavior and complete the deployment and operational checks. See the [ordered roadmap and exit criteria](M6_READINESS.md#prioritized-implementation-batches).
 
+Batch 2 keeps atomic snapshot publication and exact in-scope semantic ranking. Ingestion rejects oversized indexed workloads before publication. Semantic search applies SQL scope and budgets before materializing vectors, and the search panel displays any candidate-budget refusal. Repository detail batches symbol reads. The graph endpoint bounds nodes, edges, and serialized items and labels partial responses. The UI loads a file scope on the producing snapshot when the overview is partial. See [performance verification](M6_PERFORMANCE.md) and [ADR-037](ARCHITECTURE_DECISIONS.md#adr-037-bound-ingestion-and-make-read-budgets-visible).
+
 ---
 
 ## 20. Engineering Tradeoffs & Architectural Rationale

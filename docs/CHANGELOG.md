@@ -2,6 +2,14 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M6 Batch 2 — Performance and resource limits
+
+- Add reproducible ingestion, retrieval, repository detail, dependency graph, and change-impact benchmarks.
+- Batch symbol reads, stream bounded exact semantic ranking, and enforce ingestion budgets before publication.
+- Show the candidate-budget refusal in code search and preserve the option to retry in exact mode.
+- Label limited graph previews, stream graph rows in partitions, and load omitted files within the overview snapshot.
+- Capture phase timing, process CPU time, and memory sampler gaps for ingestion diagnostics.
+
 ## M6 Batch 1 — PostgreSQL storage
 
 - Add PostgreSQL schema revision 1 and a disposable PostgreSQL 16 CI job for native vector, legacy upgrade, and publication tests.

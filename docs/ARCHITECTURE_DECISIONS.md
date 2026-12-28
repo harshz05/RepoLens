@@ -52,6 +52,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 
 ### Milestone 6: Production readiness
 - [ADR-036: Version PostgreSQL Storage and Record Embedding Provenance](#adr-036-version-postgresql-storage-and-record-embedding-provenance)
+- [ADR-037: Bound Ingestion and Make Read Budgets Visible](#adr-037-bound-ingestion-and-make-read-budgets-visible)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -646,6 +647,19 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Trade-offs and limits** — PostgreSQL's vector representation uses float32. Converting a large text column can rewrite it and hold locks, so plan a maintenance window and backup. Legacy provider fields remain null until reindex because existing metadata cannot establish which service produced the values. Future vector indexes will need a dimension-specific strategy. This batch keeps Python-side ranking.
 - **Implementation** — [PostgreSQL migration](../packages/db/postgres_migration.py) · [Models](../packages/db/models.py) · [Provider](../packages/code_intel/embeddings/provider.py) · [Retrieval](../packages/code_intel/retrieval/semantic_search.py) · [Validation](../tests/test_postgres_storage.py)
 - **Interview explanation** — “A model name and a vector length do not establish a shared embedding space. We record the producer and validate it at retrieval. PostgreSQL enforces per-row dimensions, and a transactional revision moves legacy data in place without changing evidence IDs.”
+
+---
+
+### ADR-037: Bound Ingestion and Make Read Budgets Visible
+
+- **Status** — Implemented in M6 Batch 2.
+- **Problem** — The baseline staged every indexed artifact in one process, issued a symbol query per file, loaded every candidate vector and source chunk into Python, and rendered every graph node. In the 3,000-file fixture that meant 3,006 detail statements and a full-graph Chrome median of about 10 seconds.
+- **Decision** — Keep the transaction that publishes a complete snapshot. Admit work within explicit source, parser-output, chunk, and embedding budgets. Batch detail reads. Filter and count semantic candidates in SQL, stream eligible vectors, and keep a top-k heap while computing exact cosine scores. Return a labeled graph preview under node, edge, and serialized item budgets. Retrieve a narrower file graph against the same snapshot when requested.
+- **Alternatives and trade-offs** — Publishing partial snapshots would break the meaning of completed evidence. Scoring an arbitrary subset could silently miss the best search result, so over-budget semantic requests fail explicitly. Approximate vector indexing needs per-engine plans and quality measurements. File-scoped graph reads require another request, but preserve access beyond the overview. Complete detail still returns all files for existing clients.
+- **Implementation** — The graph reads 32-row partitions and checks UTF-8 bytes for each admitted item. This keeps byte enforcement independent of cursor batching. [File admission](../packages/code_intel/file_filter.py) · [Ingestion stages](../services/worker/ingestion_worker.py) · [Semantic ranking](../packages/code_intel/retrieval/semantic_search.py) · [Detail and graph routes](../apps/api/app/api/v1/repositories.py) · [Graph UI](../apps/web/components/DependencyGraph.tsx) · [Benchmark record](M6_PERFORMANCE.md)
+- **Scalability and consequences** — Repository detail has a fixed query count for a nonempty snapshot, while serialization grows with the number of files and symbols. Exact ranking grows with the accepted candidate count. Graph response and layout work are bounded by admitted items. Concurrent ingestion memory and checkout disk still need separate capacity controls.
+- **When to revisit** — Revisit memory placement and repository paging when the supported fixture size or measured concurrency exceeds the single-worker envelope. Revisit ranking and graph budgets against query plans, recall, and rendering measurements.
+- **Interview explanation** — “Limiting a response is only useful if it also bounds the work we want to control. I kept a complete-snapshot transaction, rejected oversize ingestion, and used streamed exact ranking for the accepted candidate set. Graph limits are visible, and opening a file stays on the same indexed snapshot.”
 
 ---
 
