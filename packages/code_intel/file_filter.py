@@ -81,8 +81,15 @@ def get_file_language(file_path: Path) -> str:
     ext = file_path.suffix.lower()
     return EXTENSION_TO_LANGUAGE.get(ext, "text")
 
-def scan_repository_files(repo_dir: Path) -> List[Tuple[Path, str, int, int]]:
+class RepositoryBudgetExceeded(RuntimeError):
+    """The index would be incomplete under the active ingestion budgets."""
+
+
+def scan_repository_files(
+    repo_dir: Path, *, max_files: int | None = None, max_source_bytes: int | None = None,
+) -> List[Tuple[Path, str, int, int]]:
     scanned_files: List[Tuple[Path, str, int, int]] = []
+    source_bytes = 0
     repo_dir = repo_dir.resolve()
 
     for root, dirs, files in os.walk(repo_dir):
@@ -112,6 +119,10 @@ def scan_repository_files(repo_dir: Path) -> List[Tuple[Path, str, int, int]]:
                 if not is_text_file(full_path):
                     continue
 
+                if max_files is not None and len(scanned_files) >= max_files:
+                    raise RepositoryBudgetExceeded(f"Repository exceeds {max_files} indexable files")
+                if max_source_bytes is not None and source_bytes + byte_size > max_source_bytes:
+                    raise RepositoryBudgetExceeded(f"Repository exceeds {max_source_bytes} source bytes")
                 rel_path = full_path.relative_to(repo_dir)
                 language = get_file_language(full_path)
 
@@ -119,7 +130,10 @@ def scan_repository_files(repo_dir: Path) -> List[Tuple[Path, str, int, int]]:
                     line_count = sum(1 for _ in f)
 
                 scanned_files.append((rel_path, language, line_count, byte_size))
+                source_bytes += byte_size
 
+            except RepositoryBudgetExceeded:
+                raise
             except Exception:
                 continue
 

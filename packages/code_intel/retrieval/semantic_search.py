@@ -1,34 +1,30 @@
 import asyncio
-import math
+import heapq
 from typing import List, Optional
+
+import numpy as np
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
 from packages.db.models import RepositoryVersion, File, Symbol, CodeChunk
 from packages.code_intel.models import RankedChunk, EmbeddingVersionMismatchError
 from packages.code_intel.embeddings.provider import BaseEmbeddingProvider, get_embedding_provider, validate_vectors
 
-def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Compute cosine similarity between two float vectors."""
-    if not vec_a or not vec_b:
-        return 0.0
-    dim = min(len(vec_a), len(vec_b))
-    if dim == 0:
-        return 0.0
+MAX_SEMANTIC_CANDIDATES = 12_000
+MAX_SEMANTIC_VALUES = 8_000_000
+SEMANTIC_BATCH = 128
 
-    dot = sum(vec_a[i] * vec_b[i] for i in range(dim))
-    norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(dim)))
-    norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(dim)))
 
-    if norm_a < 1e-12 or norm_b < 1e-12:
-        return 0.0
-    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+class SemanticBudgetExceeded(RuntimeError):
+    def __init__(self, budget: int):
+        super().__init__(
+            f"Semantic search exceeds its {budget:,}-candidate budget. Narrow by file, language or symbol kind, "
+            "or use exact search."
+        )
+
 
 class SemanticSearcher:
-    """
-    Dense Vector Semantic Searcher.
-    Executes cosine similarity search over code chunks with model version compatibility checks.
-    """
+    """Rank all eligible candidates within a bounded exact cosine search."""
 
     @classmethod
     async def search(
@@ -43,49 +39,34 @@ class SemanticSearcher:
         kind_filter: Optional[str] = None,
     ) -> List[RankedChunk]:
         cleaned_query = query.strip()
-        if not cleaned_query:
+        if not cleaned_query or limit < 1:
             return []
 
         active_provider = provider or get_embedding_provider()
-
-        # 1. Fetch RepositoryVersion to verify embedding model and dimension compatibility
-        ver_stmt = select(RepositoryVersion).where(RepositoryVersion.id == repository_version_id)
-        ver_res = await session.execute(ver_stmt)
-        repo_ver = ver_res.scalar_one_or_none()
-
-        # Fetch candidate files
-        file_stmt = select(File).where(File.repository_version_id == repository_version_id)
+        repo_ver = await session.get(RepositoryVersion, repository_version_id)
+        candidates = select(CodeChunk.id).join(File, CodeChunk.file_id == File.id).where(
+            File.repository_version_id == repository_version_id, CodeChunk.embedding.is_not(None),
+        )
         if file_filter:
-            file_stmt = file_stmt.where(File.path == file_filter)
+            candidates = candidates.where(File.path == file_filter)
         if language_filter:
-            file_stmt = file_stmt.where(File.language == language_filter)
+            candidates = candidates.where(File.language == language_filter)
+        if kind_filter:
+            candidates = candidates.outerjoin(Symbol, and_(
+                Symbol.id == CodeChunk.symbol_id, Symbol.file_id == CodeChunk.file_id,
+            )).where(or_(CodeChunk.symbol_id.is_(None), Symbol.kind == kind_filter))
 
-        file_res = await session.execute(file_stmt)
-        files = file_res.scalars().all()
-        file_map = {f.id: f for f in files}
-        file_ids = list(file_map.keys())
-
-        if not file_ids:
+        budget = min(MAX_SEMANTIC_CANDIDATES, MAX_SEMANTIC_VALUES // active_provider.dimension)
+        count = await session.scalar(select(func.count()).select_from(candidates.limit(budget + 1).subquery()))
+        if not count:
             return []
-
-        # 4. Query code chunks
-        chunk_stmt = select(CodeChunk).where(CodeChunk.file_id.in_(file_ids), CodeChunk.embedding.is_not(None))
-        chunk_res = await session.execute(chunk_stmt)
-        all_chunks = chunk_res.scalars().all()
-
-        if not all_chunks:
-            return []
+        if count > budget:
+            raise SemanticBudgetExceeded(budget)
 
         expected = (active_provider.provider_id, active_provider.model_name, active_provider.dimension)
-        if (
-            repo_ver is None or (repo_ver.embedding_provider, repo_ver.embedding_model, repo_ver.embedding_dimension) != expected
-            or any(
-                (chunk.embedding_provider, chunk.embedding_model, chunk.embedding_dimension) != expected
-                or len(chunk.embedding) != active_provider.dimension
-                for chunk in all_chunks
-            )
-        ):
-            raise EmbeddingVersionMismatchError(
+
+        def mismatch() -> EmbeddingVersionMismatchError:
+            return EmbeddingVersionMismatchError(
                 "Repository embedding provider, model or dimension is unknown or incompatible. Re-indexing required.",
                 stored_model=repo_ver.embedding_model if repo_ver else None,
                 stored_dim=repo_ver.embedding_dimension if repo_ver else None,
@@ -93,55 +74,61 @@ class SemanticSearcher:
                 current_dim=active_provider.dimension,
             )
 
+        if repo_ver is None or (repo_ver.embedding_provider, repo_ver.embedding_model, repo_ver.embedding_dimension) != expected:
+            raise mismatch()
         query_vec = await asyncio.to_thread(active_provider.embed_query, cleaned_query)
         validate_vectors([query_vec], 1, active_provider.dimension)
-        # 5. Fetch all symbol kinds for chunks
-        sym_ids = [c.symbol_id for c in all_chunks if c.symbol_id]
-        sym_kind_map = {}
-        if sym_ids:
-            sym_stmt = select(Symbol.id, Symbol.kind).where(Symbol.id.in_(sym_ids))
-            sym_res = await session.execute(sym_stmt)
-            for s_id, s_kind in sym_res.all():
-                sym_kind_map[s_id] = s_kind
+        query_array = np.asarray(query_vec, dtype=np.float64)
+        query_norm = np.linalg.norm(query_array)
+        heap: list[tuple[float, str]] = []
+        stream = await session.stream(candidates.add_columns(
+            CodeChunk.embedding, CodeChunk.embedding_provider, CodeChunk.embedding_model, CodeChunk.embedding_dimension,
+        ).limit(budget + 1).execution_options(yield_per=SEMANTIC_BATCH))
+        seen = 0
+        try:
+            async for batch in stream.partitions():
+                seen += len(batch)
+                if seen > budget:
+                    raise SemanticBudgetExceeded(budget)
+                if any((row[2], row[3], row[4]) != expected or len(row[1]) != expected[2] for row in batch):
+                    raise mismatch()
+                matrix = np.asarray([row[1] for row in batch], dtype=np.float64)
+                dots = np.einsum("ij,j->i", matrix, query_array)
+                norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix))
+                scores = np.zeros(len(batch))
+                np.divide(dots, norms * query_norm, out=scores, where=(norms >= 1e-12) & (query_norm >= 1e-12))
+                for row, score in zip(batch, scores.clip(0, 1), strict=True):
+                    item = (float(score), row[0])
+                    if len(heap) < limit:
+                        heapq.heappush(heap, item)
+                    else:
+                        heapq.heappushpop(heap, item)
+        finally:
+            await stream.close()
 
-        # 6. Compute similarities
-        scored_chunks: List[tuple[CodeChunk, float]] = []
-        for chunk in all_chunks:
-            if kind_filter and chunk.symbol_id and sym_kind_map.get(chunk.symbol_id) != kind_filter:
-                continue
-
-            chunk_vec = chunk.embedding
-            if chunk_vec:
-                score = compute_cosine_similarity(query_vec, chunk_vec)
-                scored_chunks.append((chunk, score))
-
-        # Sort by similarity descending
-        scored_chunks.sort(key=lambda x: x[1], reverse=True)
-        top_chunks = scored_chunks[:limit]
-
-        # 7. Build RankedChunk results
-        results: List[RankedChunk] = []
-        for chunk, score in top_chunks:
-            file_obj = file_map.get(chunk.file_id)
-            f_path = file_obj.path if file_obj else ""
-            lang = file_obj.language if file_obj else chunk.language
-
-            results.append(
-                RankedChunk(
-                    chunk_id=chunk.id,
-                    file_id=chunk.file_id,
-                    file_path=f_path,
-                    language=lang,
-                    start_line=chunk.start_line,
-                    end_line=chunk.end_line,
-                    content=chunk.content,
-                    score=round(score, 4),
-                    match_type="semantic",
-                    symbol_id=chunk.symbol_id,
-                    symbol_fqn=chunk.symbol_fqn,
-                    symbol_kind=sym_kind_map.get(chunk.symbol_id) if chunk.symbol_id else None,
-                    embedding_model=chunk.embedding_model,
-                )
-            )
-
+        if not heap:
+            return []
+        # Only winners need source text and display metadata.
+        winners = (await session.execute(
+            select(CodeChunk.id, CodeChunk.file_id, File.path, File.language, CodeChunk.start_line, CodeChunk.end_line,
+                   CodeChunk.content, CodeChunk.symbol_id, CodeChunk.symbol_fqn, Symbol.kind, CodeChunk.embedding_model)
+            .select_from(CodeChunk)
+            .join(File, CodeChunk.file_id == File.id)
+            .outerjoin(Symbol, and_(Symbol.id == CodeChunk.symbol_id, Symbol.file_id == CodeChunk.file_id))
+            .where(CodeChunk.id.in_([chunk_id for _, chunk_id in heap]),
+                   File.repository_version_id == repository_version_id,
+                   CodeChunk.embedding_provider == expected[0], CodeChunk.embedding_model == expected[1],
+                   CodeChunk.embedding_dimension == expected[2])
+        )).all()
+        by_id = {row[0]: row for row in winners}
+        if len(by_id) != len(heap):
+            raise mismatch()
+        results = []
+        for score, chunk_id in sorted(heap, reverse=True):
+            _, file_id, path, language, start, end, content, symbol_id, fqn, kind, model = by_id[chunk_id]
+            results.append(RankedChunk(
+                chunk_id=chunk_id, file_id=file_id, file_path=path, language=language, start_line=start, end_line=end,
+                content=content, score=round(score, 4), match_type="semantic",
+                symbol_id=symbol_id, symbol_fqn=fqn, symbol_kind=kind, embedding_model=model,
+            ))
         return results

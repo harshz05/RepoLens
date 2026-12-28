@@ -150,6 +150,7 @@ interface DependencyGraphProps {
   versionId?: string;
   symbolIds?: string[];
   edgeIds?: string[];
+  indexedFiles?: { path: string }[];
   onNavigateToSource?: (location: SourceLocation) => void;
 }
 
@@ -158,6 +159,7 @@ export default function DependencyGraph({
   versionId,
   symbolIds,
   edgeIds,
+  indexedFiles,
   onNavigateToSource,
 }: DependencyGraphProps) {
   const [graphData, setGraphData] = useState<{
@@ -167,10 +169,13 @@ export default function DependencyGraph({
     nodes: GraphNodeData[];
     edges: { id: string; source: string; target: string; label: string }[];
     files_count: number;
+    truncated?: boolean;
   } | null>(null);
 
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [overview, setOverview] = useState<{ version: string; truncated: boolean } | null>(null);
+  const [refresh, setRefresh] = useState(0);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -194,47 +199,55 @@ export default function DependencyGraph({
   const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
   const graphParams = new URLSearchParams();
   if (versionId) graphParams.set("version_id", versionId);
+  const scopedFile = overview?.truncated && selectedFileFilter !== "ALL" ? selectedFileFilter : undefined;
+  if (scopedFile) {
+    graphParams.set("file_path", scopedFile);
+    if (overview?.version) graphParams.set("version_id", overview.version);
+  }
   symbolIds?.forEach((id) => graphParams.append("symbols", id));
   const graphQuery = graphParams.size ? `?${graphParams}` : "";
   const edgeKey = edgeIds?.join(",");
 
   // Fetch Graph Data
-  const fetchGraph = useCallback(async () => {
+  const fetchGraph = useCallback(async (signal: AbortSignal) => {
     setIsLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/graph${graphQuery}`);
+      const res = await fetch(`${API_BASE}/api/v1/repositories/${repositoryId}/graph${graphQuery}`, { signal });
       if (!res.ok) {
         throw new Error("Failed to fetch repository dependency graph");
       }
       const data = await res.json();
+      if (signal.aborted) return;
       if (edgeKey !== undefined) {
         const selected = new Set(edgeKey.split(","));
         data.edges = data.edges.filter((edge: { id: string }) => selected.has(edge.id));
       }
+      if (!scopedFile) setOverview({ version: data.version_id, truncated: Boolean(data.truncated) });
       setGraphData(data);
     } catch (err: any) {
-      setError(err.message || "Failed to load dependency graph");
+      if (!signal.aborted) setError(err.message || "Failed to load dependency graph");
     } finally {
-      setIsLoading(false);
+      if (!signal.aborted) setIsLoading(false);
     }
-  }, [API_BASE, edgeKey, graphQuery, repositoryId]);
+  }, [API_BASE, edgeKey, graphQuery, repositoryId, scopedFile]);
 
   useEffect(() => {
-    if (repositoryId) {
-      fetchGraph();
-    }
-  }, [repositoryId, fetchGraph]);
+    if (!repositoryId) return;
+    const request = new AbortController();
+    void fetchGraph(request.signal);
+    return () => request.abort();
+  }, [repositoryId, fetchGraph, refresh]);
 
   // Unique files list for filter
   const fileOptions = useMemo(() => {
     if (!graphData) return [];
-    const files = new Set<string>();
+    const files = new Set<string>(overview?.truncated ? indexedFiles?.map((file) => file.path) : []);
     graphData.nodes.forEach((n) => {
       if (n.file_path) files.add(n.file_path);
     });
     return Array.from(files).sort();
-  }, [graphData]);
+  }, [graphData, indexedFiles, overview?.truncated]);
 
   // Layout & Transform Graph Data for React Flow
   useEffect(() => {
@@ -395,7 +408,13 @@ export default function DependencyGraph({
           {fileOptions.length > 0 && (
             <select
               value={selectedFileFilter}
-              onChange={(e) => setSelectedFileFilter(e.target.value)}
+              onChange={(e) => {
+                detailRequest.current?.abort();
+                setSelectedNodeData(null);
+                setSelectedSymbolDetail(null);
+                setDetailError(null);
+                setSelectedFileFilter(e.target.value);
+              }}
               className="px-2.5 py-1.5 rounded-lg bg-obsidian-base border border-obsidian-border text-gray-300 text-xs font-mono focus:outline-none focus:border-electric-indigo"
             >
               <option value="ALL">All Files ({fileOptions.length})</option>
@@ -421,6 +440,12 @@ export default function DependencyGraph({
         </div>
       </div>
 
+      {graphData?.truncated && !isLoading && !error && (
+        <p role="status" className="border-b border-obsidian-border px-4 py-2 text-xs text-amber-300">
+          This graph is a preview. {scopedFile ? "This file exceeds the graph response budget." : "Choose a file to load its graph."}
+        </p>
+      )}
+
       {/* Main Canvas Area */}
       <div className="flex-1 relative flex">
         {isLoading ? (
@@ -432,7 +457,7 @@ export default function DependencyGraph({
           <div className="flex-1 flex items-center justify-center flex-col bg-obsidian-base p-6 text-center">
             <p className="text-xs font-mono text-electric-rose mb-3">{error}</p>
             <button
-              onClick={fetchGraph}
+              onClick={() => setRefresh((current) => current + 1)}
               className="px-3 py-1.5 rounded-lg bg-obsidian-elevated text-xs font-mono text-white border border-obsidian-border"
             >
               Retry

@@ -85,3 +85,36 @@ test("graph renders API source locations and filters by repository path", async 
   await expect(excerpt.getByText("indexed-commit")).toBeVisible();
   await expect(excerpt.locator('[aria-current="location"] code')).toHaveText("export function run() {");
 });
+
+test("a truncated overview can load a file omitted from the preview", async ({ page }) => {
+  const api = "**/api/v1/repositories";
+  const headers = { "access-control-allow-origin": "*" };
+  const repo = {
+    id: "preview", owner: "example", name: "large", default_branch: "main",
+    created_at: "2026-01-01T00:00:00Z", latest_status: "COMPLETED",
+    total_files: 2, version_id: "pinned",
+    files: [{ id: "a", path: "a.py" }, { id: "z", path: "z.py" }],
+  };
+  const graph = (path: string, truncated: boolean) => ({
+    version_id: "pinned", total_nodes: 1, total_edges: 0, files_count: 1, truncated,
+    nodes: [{ id: path, label: path, fqn: `${path}::run`, kind: "function", file_path: path, line_range: [1, 2] }],
+    edges: [],
+  });
+  await page.route(api, (route) => route.fulfill({ json: [repo], headers }));
+  await page.route(`${api}/preview`, (route) => route.fulfill({ json: repo, headers }));
+  await page.route(`${api}/preview/graph`, (route) => route.fulfill({ json: graph("a.py", true), headers }));
+  await page.route(`${api}/preview/graph?*`, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("file_path")).toBe("z.py");
+    expect(params.get("version_id")).toBe("pinned");
+    return route.fulfill({ json: graph("z.py", false), headers });
+  });
+  await page.goto("/");
+  await expect(page.getByText("Choose a file to load its graph.", { exact: false })).toBeVisible();
+  await expect(page.locator('.react-flow__node[data-id="z.py"]')).toHaveCount(0);
+  await page.getByRole("combobox").selectOption("z.py");
+  await expect(page.locator('.react-flow__node[data-id="z.py"]')).toBeVisible();
+  await expect(page.getByText("Choose a file to load its graph.", { exact: false })).toHaveCount(0);
+  await page.getByRole("combobox").selectOption("ALL");
+  await expect(page.locator('.react-flow__node[data-id="a.py"]')).toBeVisible();
+});

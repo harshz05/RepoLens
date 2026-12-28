@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections import defaultdict
 from io import StringIO
 from uuid import uuid4
 from typing import List, Dict, Optional
@@ -39,6 +40,7 @@ from services.worker.ingestion_worker import (
 )
 from services.worker.audit_worker import run_audit_pipeline
 from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
+from packages.code_intel.retrieval.semantic_search import SemanticBudgetExceeded
 from packages.code_intel.rag.service import CodebaseRAGService
 from packages.code_intel.embeddings.provider import EmbeddingProviderError, get_embedding_provider
 from apps.api.app.schemas import (
@@ -68,6 +70,10 @@ from apps.api.app.schemas import (
     QualityFindingSchema,
     AuditSummarySchema,
 )
+
+GRAPH_NODE_LIMIT = 1_000
+GRAPH_EDGE_LIMIT = 2_500
+GRAPH_ITEM_BYTES = 1024 * 1024
 
 router = APIRouter(prefix="/repositories", tags=["Repositories"])
 
@@ -304,21 +310,26 @@ async def get_repository_detail(id: str, db: AsyncSession = Depends(get_async_se
         file_res = await db.execute(file_stmt)
         files = file_res.scalars().all()
 
-        file_ids = [f.id for f in files]
-        if file_ids:
-            dep_count_stmt = select(func.count(Dependency.id)).where(Dependency.file_id.in_(file_ids))
+        symbols_by_file = defaultdict(list)
+        if files:
+            scope = select(File.id).where(File.repository_version_id == latest_ver.id)
+            dep_count_stmt = select(func.count(Dependency.id)).where(Dependency.file_id.in_(scope))
             dep_res = await db.execute(dep_count_stmt)
             total_dependencies = dep_res.scalar() or 0
 
-            chunk_count_stmt = select(func.count(CodeChunk.id)).where(CodeChunk.file_id.in_(file_ids))
+            chunk_count_stmt = select(func.count(CodeChunk.id)).where(CodeChunk.file_id.in_(scope))
             chunk_res = await db.execute(chunk_count_stmt)
             total_chunks = chunk_res.scalar() or 0
+            symbol_rows = await db.scalars(
+                select(Symbol).where(Symbol.file_id.in_(scope))
+                .order_by(Symbol.file_id, Symbol.start_line, Symbol.id)
+            )
+            for symbol in symbol_rows:
+                symbols_by_file[symbol.file_id].append(symbol)
 
         for f in files:
             language_breakdown[f.language] = language_breakdown.get(f.language, 0) + 1
-            sym_stmt = select(Symbol).where(Symbol.file_id == f.id)
-            sym_res = await db.execute(sym_stmt)
-            symbols = sym_res.scalars().all()
+            symbols = symbols_by_file.get(f.id, [])
             total_symbols += len(symbols)
 
             files_list.append({
@@ -441,95 +452,83 @@ async def get_repository_graph(
             languages={},
         )
 
-    # Fetch files
-    files_stmt = select(File).where(File.repository_version_id == latest_ver.id)
+    scope = select(File.id).where(File.repository_version_id == latest_ver.id)
     if symbols:
-        files_stmt = files_stmt.where(File.id.in_(select(Symbol.file_id).where(Symbol.id.in_(symbols))))
+        scope = scope.where(File.id.in_(select(Symbol.file_id).where(Symbol.id.in_(symbols))))
     if file_path:
-        files_stmt = files_stmt.where(File.path == file_path)
-    files_res = await db.execute(files_stmt)
-    files = files_res.scalars().all()
-    file_map = {f.id: f for f in files}
-    file_ids = list(file_map.keys())
+        scope = scope.where(File.path == file_path)
+    languages = dict((await db.execute(
+        select(File.language, func.count()).where(File.id.in_(scope)).group_by(File.language)
+    )).all())
 
-    languages: Dict[str, int] = {}
-    for f in files:
-        languages[f.language] = languages.get(f.language, 0) + 1
-
-    if not file_ids:
-        return RepositoryGraphResponse(
-            repository_id=repo.id,
-            version_id=latest_ver.id,
-            total_nodes=0,
-            total_edges=0,
-            nodes=[],
-            edges=[],
-            files_count=0,
-            languages=languages,
-        )
-
-    # Fetch symbols
-    sym_stmt = select(Symbol).where(Symbol.file_id.in_(file_ids))
+    symbols_stmt = select(Symbol, File.path).join(File, Symbol.file_id == File.id).where(File.id.in_(scope))
     if symbols:
-        sym_stmt = sym_stmt.where(Symbol.id.in_(symbols))
+        symbols_stmt = symbols_stmt.where(Symbol.id.in_(symbols))
     if kind:
-        sym_stmt = sym_stmt.where(Symbol.kind == kind)
-    sym_res = await db.execute(sym_stmt)
-    symbols = sym_res.scalars().all()
-    symbol_ids = {s.id for s in symbols}
-
+        symbols_stmt = symbols_stmt.where(Symbol.kind == kind)
+    reasons = []
+    remaining_bytes = GRAPH_ITEM_BYTES
     nodes: List[GraphNodeSchema] = []
-    for s in symbols:
-        file_obj = file_map.get(s.file_id)
-        f_path = file_obj.path if file_obj else ""
-        nodes.append(
-            GraphNodeSchema(
-                id=s.id,
-                label=s.name,
-                fqn=s.fully_qualified_name,
-                kind=s.kind,
-                file_path=f_path,
-                line_range=(s.start_line, s.end_line),
-                signature=s.signature,
-                docstring=s.docstring,
-            )
-        )
-
-    # Fetch dependencies
-    dep_stmt = select(Dependency).where(
-        Dependency.caller_symbol_id.in_(symbol_ids),
-        Dependency.callee_symbol_id.in_(symbol_ids),
-        Dependency.file_id.in_(file_ids),
+    symbol_rows = await db.stream(
+        symbols_stmt.order_by(File.path, Symbol.start_line, Symbol.id)
+        .limit(GRAPH_NODE_LIMIT + 1).execution_options(yield_per=32)
     )
-    dep_res = await db.execute(dep_stmt)
-    deps = dep_res.scalars().all()
+    try:
+        async for symbol, path in symbol_rows:
+            if len(nodes) == GRAPH_NODE_LIMIT:
+                reasons.append("node_limit")
+                break
+            node = GraphNodeSchema(
+                id=symbol.id, label=symbol.name, fqn=symbol.fully_qualified_name, kind=symbol.kind,
+                file_path=path, line_range=(symbol.start_line, symbol.end_line),
+                signature=symbol.signature, docstring=symbol.docstring,
+            )
+            item_bytes = len(node.model_dump_json().encode("utf-8")) + 1
+            if item_bytes > remaining_bytes:
+                reasons.append("byte_limit")
+                break
+            remaining_bytes -= item_bytes
+            nodes.append(node)
+    finally:
+        await symbol_rows.close()
 
     edges: List[GraphEdgeSchema] = []
-    for dep in deps:
-        if dep.caller_symbol_id in symbol_ids and dep.callee_symbol_id in symbol_ids:
-            file_obj = file_map.get(dep.file_id)
-            edges.append(
-                GraphEdgeSchema(
-                    id=f"edge-{dep.id}",
-                    source=dep.caller_symbol_id,
-                    target=dep.callee_symbol_id,
-                    type=dep.dependency_type,
-                    label=dep.dependency_type,
-                    line_number=dep.line_number,
-                    file_path=file_obj.path if file_obj else None,
+    if nodes:
+        ids = [node.id for node in nodes]
+        edge_rows = await db.stream(
+            select(Dependency, File.path).join(File, Dependency.file_id == File.id).where(
+                Dependency.caller_symbol_id.in_(ids), Dependency.callee_symbol_id.in_(ids),
+                File.id.in_(scope),
+            ).order_by(File.path, Dependency.line_number, Dependency.id)
+            .limit(GRAPH_EDGE_LIMIT + 1).execution_options(yield_per=32)
+        )
+        try:
+            async for dependency, path in edge_rows:
+                if len(edges) == GRAPH_EDGE_LIMIT:
+                    reasons.append("edge_limit")
+                    break
+                edge = GraphEdgeSchema(
+                    id=f"edge-{dependency.id}", source=dependency.caller_symbol_id,
+                    target=dependency.callee_symbol_id, type=dependency.dependency_type,
+                    label=dependency.dependency_type, line_number=dependency.line_number, file_path=path,
                 )
-            )
+                item_bytes = len(edge.model_dump_json().encode("utf-8")) + 1
+                if item_bytes > remaining_bytes:
+                    if "byte_limit" not in reasons:
+                        reasons.append("byte_limit")
+                    break
+                remaining_bytes -= item_bytes
+                edges.append(edge)
+        finally:
+            await edge_rows.close()
 
     return RepositoryGraphResponse(
-        repository_id=repo.id,
-        version_id=latest_ver.id,
-        total_nodes=len(nodes),
-        total_edges=len(edges),
-        nodes=nodes,
-        edges=edges,
-        files_count=len(files),
-        languages=languages,
+        repository_id=repo.id, version_id=latest_ver.id,
+        total_nodes=len(nodes), total_edges=len(edges), nodes=nodes, edges=edges,
+        files_count=sum(languages.values()), languages=languages,
+        truncated=bool(reasons), truncation_reasons=reasons,
     )
+
 
 @router.get("/{id}/symbols/{symbol_id}/dependencies", response_model=SymbolDependencyDetailResponse)
 async def get_symbol_dependencies(
@@ -694,6 +693,8 @@ async def search_repository(
         )
     except EmbeddingProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except SemanticBudgetExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -750,6 +751,8 @@ async def chat_with_repository(
         raise HTTPException(status_code=404, detail=str(val_err))
     except EmbeddingProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except SemanticBudgetExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 

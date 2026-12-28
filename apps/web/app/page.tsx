@@ -585,6 +585,7 @@ export default function CommandCenter() {
               <DependencyGraph
                 key={selectedRepo.id}
                 repositoryId={selectedRepo.id}
+                indexedFiles={selectedRepo.files}
                 onNavigateToSource={navigateToSource}
               />
             ) : activeTab === "chat" ? (

@@ -288,7 +288,7 @@ async def test_incomplete_audits_keep_findings_without_claiming_a_health_score(l
         assert '"step": "COMPLETED"' in response.text
 
 
-async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publication(local_git_repo):
+async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publication(local_git_repo, monkeypatch):
     original_id = await _ingest(local_git_repo)
     original_audit_id = await _audit(original_id)
     async with AsyncSessionLocal() as session:
@@ -321,13 +321,17 @@ async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publica
 
     clone_failure_id, _ = await run_attempt(branch="nonexistent")
     publication_failure_id, failed_run_id = await run_attempt(fail_publication=True)
+    with monkeypatch.context() as budget:
+        budget.setattr("services.worker.ingestion_worker.MAX_EMBEDDING_VALUES", 0)
+        budget_failure_id, budget_run_id = await run_attempt()
     async with AsyncSessionLocal() as session:
         assert (await latest_completed_snapshot(session, repo_id)).id == original_id
-        for version_id in (clone_failure_id, publication_failure_id):
+        for version_id in (clone_failure_id, publication_failure_id, budget_failure_id):
             failed = await session.get(RepositoryVersion, version_id)
             assert failed.status == "FAILED"
             assert await session.scalar(select(File.id).where(File.repository_version_id == version_id)) is None
         assert (await session.get(AnalysisRun, failed_run_id)).error_log == "publication failed"
+        assert "embedding values" in (await session.get(AnalysisRun, budget_run_id)).error_log
 
     replacement_id, run_id = await run_attempt()
     async with AsyncSessionLocal() as session:
@@ -343,4 +347,6 @@ async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publica
         response = await client.get(f"/api/v1/repositories/events/{run_id}")
         assert response.status_code == 200
         assert '"step": "COMPLETED"' in response.text
+        exhausted = await client.get(f"/api/v1/repositories/events/{budget_run_id}")
+        assert '"step": "FAILED"' in exhausted.text and "embedding values" in exhausted.text
         assert (await client.get("/api/v1/repositories/events/unknown")).status_code == 404

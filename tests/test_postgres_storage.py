@@ -274,3 +274,10 @@ async def test_postgres_concurrent_publication_isolates_and_rolls_back(postgres,
         ):
             path = f"/api/v1/repositories/{repo}/versions/{version}/source"
             assert (await client.get(path, params={"file_path": file_path})).status_code == expected
+        detail = await client.get("/api/v1/repositories/repo")
+        graph = await client.get("/api/v1/repositories/repo/graph")
+        assert detail.status_code == graph.status_code == 200
+        assert detail.json()["version_id"] == graph.json()["version_id"] == "good"
+        assert detail.json()["total_symbols"] == graph.json()["total_nodes"] == 1
+        assert graph.json()["nodes"][0]["file_path"] == "new.py"
+        assert not graph.json()["truncated"]

@@ -94,6 +94,8 @@ class RepositoryGraphResponse(BaseModel):
     edges: List[GraphEdgeSchema]
     files_count: int
     languages: Dict[str, int]
+    truncated: bool = False
+    truncation_reasons: List[str] = Field(default_factory=list)
 
 class SymbolDependencyDetailResponse(BaseModel):
     symbol: SymbolSchema

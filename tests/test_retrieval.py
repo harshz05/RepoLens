@@ -1,17 +1,20 @@
 import uuid
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.db.session import init_db, AsyncSessionLocal
+from apps.api.app.main import app
 from packages.db.models import Repository, RepositoryVersion, File, Symbol, CodeChunk
 from packages.code_intel.embeddings.provider import DeterministicLocalEmbeddingProvider
 from packages.code_intel.retrieval.exact_matcher import ExactMatcher
-from packages.code_intel.retrieval.semantic_search import SemanticSearcher
+from packages.code_intel.retrieval import semantic_search
+from packages.code_intel.retrieval.semantic_search import SemanticSearcher, SemanticBudgetExceeded
 from packages.code_intel.retrieval.keyword_search import KeywordSearcher
 from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
 
 @pytest.mark.asyncio
-async def test_multi_signal_retrieval_and_hybrid_rrf():
+async def test_multi_signal_retrieval_and_hybrid_rrf(monkeypatch):
     await init_db()
     suffix = uuid.uuid4().hex[:8]
     provider = DeterministicLocalEmbeddingProvider(dimension=768)
@@ -138,6 +141,7 @@ async def test_multi_signal_retrieval_and_hybrid_rrf():
         assert exact_res[0].match_type == "exact"
 
         # Test Signal 2: Semantic Searcher
+        monkeypatch.setattr(semantic_search, "SEMANTIC_BATCH", 1)
         sem_res = await SemanticSearcher.search(
             session=session,
             repository_version_id=ver.id,
@@ -179,3 +183,17 @@ async def test_multi_signal_retrieval_and_hybrid_rrf():
             provider=provider,
         )
         assert filtered_res.total_results == 0
+
+        monkeypatch.setattr(semantic_search, "MAX_SEMANTIC_CANDIDATES", 1)
+        with pytest.raises(SemanticBudgetExceeded, match="Narrow"):
+            await SemanticSearcher.search(session, ver.id, "payment", provider=provider)
+        filtered = await SemanticSearcher.search(
+            session, ver.id, "payment", provider=provider, file_filter=file_bill.path,
+        )
+        assert [hit.chunk_id for hit in filtered] == [chunk_bill.id]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(f"/api/v1/repositories/{repo.id}/search", json={
+                "query": "payment", "mode": "semantic",
+            })
+        assert response.status_code == 422
+        assert "candidate budget" in response.json()["detail"]

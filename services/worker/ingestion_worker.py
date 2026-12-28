@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import shutil
 import tempfile
@@ -17,11 +18,17 @@ from packages.db.models import (
 )
 from packages.code_intel.chunking.chunker import ASTAwareChunker
 from packages.code_intel.embeddings.provider import BaseEmbeddingProvider, get_embedding_provider, validate_vectors
-from packages.code_intel.file_filter import scan_repository_files
+from packages.code_intel.file_filter import RepositoryBudgetExceeded, scan_repository_files
 from packages.code_intel.parsers.registry import parser_registry
 from packages.code_intel.graph.builder import DependencyGraphBuilder
 from packages.code_intel.git import fetch_commits, run_git
 from packages.code_intel.models import ExtractedFileContext
+
+MAX_INDEXED_FILES = 5_000
+MAX_SOURCE_BYTES = 32 * 1024 * 1024
+MAX_AST_RECORDS = 60_000  # symbols, references and import records held while resolving the graph
+MAX_INDEX_CHUNKS = 12_000
+MAX_EMBEDDING_VALUES = 8_000_000
 
 class EventBroker:
     """Pub/Sub Event Broker for real-time progress updates."""
@@ -137,7 +144,7 @@ async def run_ingestion_pipeline(
             raise RuntimeError("Git did not return a valid commit hash")
 
         await emit_progress(session, run, "FILTERING", 25.0, "Scanning files & applying security filters...")
-        scanned = scan_repository_files(temp_dir)
+        scanned = scan_repository_files(temp_dir, max_files=MAX_INDEXED_FILES, max_source_bytes=MAX_SOURCE_BYTES)
         if not scanned:
             raise RuntimeError("No indexable source files found")
 
@@ -148,6 +155,8 @@ async def run_ingestion_pipeline(
         contexts: list[ExtractedFileContext] = []
         file_ids: dict[str, str] = {}
         symbol_ids: dict[str, str] = {}
+        ast_records = 0
+        progress_interval = max(10, math.ceil(len(scanned) / 100))
 
         for index, (rel_path, language, line_count, byte_size) in enumerate(scanned, start=1):
             path = rel_path.as_posix()
@@ -161,6 +170,9 @@ async def run_ingestion_pipeline(
             contents.append(FileContent(file_id=file_id, content=source.decode("utf-8", errors="ignore")))
             context = parser_registry.parse_file(source, path)
             if context is not None:
+                ast_records += len(context.symbols) + len(context.calls) + len(context.imports)
+                if ast_records > MAX_AST_RECORDS:
+                    raise RepositoryBudgetExceeded(f"Repository exceeds {MAX_AST_RECORDS} extracted AST records")
                 contexts.append(context)
                 for symbol in context.symbols:
                     symbol_id = generate_uuid_str()
@@ -173,7 +185,7 @@ async def run_ingestion_pipeline(
                         signature=symbol.signature, docstring=symbol.docstring,
                         metadata_json=json.dumps(symbol.metadata, default=str) if symbol.metadata else None,
                     ))
-            if index % 10 == 0 or index == len(scanned):
+            if index % progress_interval == 0 or index == len(scanned):
                 await emit_progress(
                     session, run, "PARSING", round(40 + index / len(scanned) * 25, 1),
                     f"Parsed {index}/{len(scanned)} files ({len(symbols)} symbols extracted).",
@@ -193,16 +205,17 @@ async def run_ingestion_pipeline(
 
         await emit_progress(session, run, "EMBEDDING", 78.0, "Preparing code chunks...")
         context_by_path = {context.file_path: context for context in contexts}
-        chunks = [
-            chunk
-            for file, content in zip(files, contents, strict=True)
-            for chunk in ASTAwareChunker.chunk_file(
+        provider = get_embedding_provider()
+        chunks = []
+        for file, content in zip(files, contents, strict=True):
+            chunks.extend(ASTAwareChunker.chunk_file(
                 code_str=content.content, file_path=file.path, language=file.language,
                 context=context_by_path.get(file.path), symbol_db_map=symbol_ids,
-            )
-        ]
-
-        provider = get_embedding_provider()
+            ))
+            if len(chunks) > MAX_INDEX_CHUNKS:
+                raise RepositoryBudgetExceeded(f"Repository exceeds {MAX_INDEX_CHUNKS} code chunks")
+            if len(chunks) * provider.dimension > MAX_EMBEDDING_VALUES:
+                raise RepositoryBudgetExceeded(f"Repository exceeds {MAX_EMBEDDING_VALUES} embedding values")
         await emit_progress(session, run, "EMBEDDING", 82.0, f"Embedding {len(chunks)} code chunks...")
         vectors = await asyncio.to_thread(
             provider.embed_documents, [(chunk.metadata_title, chunk.content) for chunk in chunks],
