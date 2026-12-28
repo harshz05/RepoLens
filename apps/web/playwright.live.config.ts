@@ -12,6 +12,7 @@ export default defineConfig({
   testMatch: "**/*.live.ts",
   outputDir: ".next/playwright-live",
   workers: 1,
+  globalSetup: "./tests/support/live-worker.ts",
   timeout: 240_000,
   use: {
     baseURL, channel: process.env.PLAYWRIGHT_CHANNEL,

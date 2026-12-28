@@ -3,10 +3,13 @@ import logging
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.orm import raiseload
+from packages.db.jobs import JobClaim
 
 from packages.db.models import (
     AuditRun,
+    BackgroundJob,
     RepositoryVersion,
     File,
     FileContent,
@@ -28,7 +31,7 @@ from packages.code_intel.quality.metrics import CodeMetricsAnalyzer, QualityFind
 from packages.code_intel.quality.coupling import CouplingAnalyzer
 from packages.code_intel.audit.health_score import HealthScoreCalculator
 from packages.code_intel.audit.ai_advisor import AIAuditAdvisor
-from services.worker.ingestion_worker import EventBroker, run_progress
+from services.worker.ingestion_worker import emit_progress
 
 logger = logging.getLogger(__name__)
 
@@ -45,42 +48,38 @@ def _load_metadata(raw: Optional[str]) -> dict:
         return {}
 
 
-async def emit_audit_progress(
-    session: AsyncSession,
-    audit_run: AuditRun,
-    step: str,
-    progress: float,
-    details: str,
-):
-    """Update AuditRun DB record and broadcast live progress event via EventBroker."""
-    audit_run.current_step = step
-    audit_run.progress_percentage = progress
-    audit_run.step_details = details
-    await session.commit()
-
-    EventBroker.publish(audit_run.id, run_progress(audit_run, "audit_run_id"))
-
 async def run_audit_pipeline(
     audit_run_id: str,
     session: AsyncSession,
     enable_ai_review: bool = False,
+    *,
+    job: JobClaim | None = None,
 ) -> None:
     """
     Main asynchronous repository security and code quality audit pipeline.
     Stages:
     QUEUED -> STATIC_SECURITY -> AST_SECURITY -> GRAPH_SECURITY -> QUALITY_ANALYSIS -> AI_REVIEW -> AGGREGATION -> COMPLETED
     """
-    stmt = select(AuditRun).where(AuditRun.id == audit_run_id)
-    res = await session.execute(stmt)
-    audit_run = res.scalar_one_or_none()
-    if not audit_run:
-        return
+    if job is None:
+        claim = await session.execute(
+            update(AuditRun)
+            .where(
+                AuditRun.id == audit_run_id, AuditRun.status == "QUEUED",
+                ~select(BackgroundJob.id).where(BackgroundJob.audit_run_id == audit_run_id).exists(),
+            )
+            .values(status="IN_PROGRESS", started_at=datetime.now(timezone.utc))
+            .returning(AuditRun.id)
+        )
+        if claim.scalar_one_or_none() is None:
+            await session.rollback()
+            return
+    audit_run = await session.get(AuditRun, audit_run_id, options=[raiseload("*")])
 
-    audit_run.status = "IN_PROGRESS"
-    audit_run.started_at = datetime.now(timezone.utc)
-    await emit_audit_progress(session, audit_run, "INITIALIZING", 5.0, "Loading repository AST and dependency graphs...")
+    async def progress(step, percent, details, *, fenced=False):
+        await emit_progress(session, audit_run, step, percent, details, job=job, fenced=fenced)
 
     try:
+        await progress("INITIALIZING", 5.0, "Loading repository AST and dependency graphs...")
         ver_stmt = select(RepositoryVersion).where(RepositoryVersion.id == audit_run.repository_version_id)
         ver_res = await session.execute(ver_stmt)
         version = ver_res.scalar_one()
@@ -94,8 +93,9 @@ async def run_audit_pipeline(
 
         if not files:
             audit_run.status = "FAILED"
+            audit_run.completed_at = datetime.now(timezone.utc)
             audit_run.error_log = "No indexed files found for this repository version."
-            await emit_audit_progress(session, audit_run, "FAILED", 0.0, "No files found to audit.")
+            await progress("FAILED", 0.0, audit_run.error_log)
             return
 
         file_ids = list(file_id_map.keys())
@@ -158,9 +158,7 @@ async def run_audit_pipeline(
                 )
 
         # Stage 1 & 2: Security Analysis (Static & AST)
-        await emit_audit_progress(
-            session,
-            audit_run,
+        await progress(
             "SECURITY_ANALYSIS",
             20.0,
             f"Executing {len(security_registry.all_rules)} security rules across {len(files)} files...",
@@ -270,15 +268,13 @@ async def run_audit_pipeline(
                 "No stored source found for this repository version. "
                 "Re-ingest the repository so original file contents are persisted."
             )
-            await emit_audit_progress(session, audit_run, "FAILED", 0.0, audit_run.error_log)
+            await progress("FAILED", 0.0, audit_run.error_log)
             return
         if files_missing_source:
             logger.warning("Audit %s: %d files had no stored source and were skipped", audit_run.id, files_missing_source)
 
         # Stage 3: Graph Reachability Security Analysis
-        await emit_audit_progress(
-            session,
-            audit_run,
+        await progress(
             "GRAPH_SECURITY",
             50.0,
             f"Evaluating call-graph reachability for {len(raw_security_findings)} security findings...",
@@ -291,9 +287,7 @@ async def run_audit_pipeline(
         enriched_security_findings = graph_analyzer.enrich_findings_with_graph_context(raw_security_findings)
 
         # Stage 4: Architectural Quality & Coupling Analysis
-        await emit_audit_progress(
-            session,
-            audit_run,
+        await progress(
             "QUALITY_ANALYSIS",
             70.0,
             "Computing coupling metrics, circular dependencies, and dead symbols...",
@@ -308,9 +302,7 @@ async def run_audit_pipeline(
 
         # Stage 5: AI Review (Selective & Grounded)
         if enable_ai_review:
-            await emit_audit_progress(
-                session,
-                audit_run,
+            await progress(
                 "AI_REVIEW",
                 85.0,
                 "Generating grounded remediation advice and architectural explanations...",
@@ -318,9 +310,7 @@ async def run_audit_pipeline(
             enriched_security_findings = await AIAuditAdvisor.review_findings(enriched_security_findings)
 
         # Stage 6: Aggregation & Health Scoring
-        await emit_audit_progress(
-            session,
-            audit_run,
+        await progress(
             "AGGREGATION",
             92.0,
             "Calculating 5-dimensional repository health metrics...",
@@ -351,6 +341,9 @@ async def run_audit_pipeline(
         if rule_errors:
             summary["security_rule_error_samples"] = rule_errors[:5]
         audit_run.summary_metrics_json = json.dumps(summary)
+
+        if job is not None:
+            await job.fence(session)
 
         # Persist Security Findings
         for sf in enriched_security_findings:
@@ -409,18 +402,19 @@ async def run_audit_pipeline(
         audit_run.status = "COMPLETED"
         audit_run.completed_at = datetime.now(timezone.utc)
         outcome = f"Health Score {audit_run.health_score}/100" if coverage["scan_complete"] else "Incomplete coverage"
-        await emit_audit_progress(
-            session,
-            audit_run,
+        await progress(
             "COMPLETED",
             100.0,
             f"Audit completed: {outcome} ({len(enriched_security_findings)} security, {len(quality_findings)} quality findings)",
+            fenced=True,
         )
 
     except Exception as exc:
         await session.rollback()
+        if job is not None:
+            raise
         audit_run = await session.get(AuditRun, audit_run_id)
         audit_run.status = "FAILED"
         audit_run.completed_at = datetime.now(timezone.utc)
         audit_run.error_log = str(exc)
-        await emit_audit_progress(session, audit_run, "FAILED", 0.0, f"Audit error: {str(exc)}")
+        await progress("FAILED", 0.0, f"Audit error: {str(exc)}")

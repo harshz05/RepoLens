@@ -3,9 +3,10 @@ from sqlalchemy.exc import DBAPIError
 
 from packages.db.models import Base, RepositoryVersion
 from packages.db.snapshot_migration import allow_repeat_snapshots
+from packages.db.job_migration import initialize_job_queue
 
 
-SCHEMA_REVISION = 1
+SCHEMA_REVISION = 2
 _MIGRATION_LOCK = 614802301
 
 
@@ -24,6 +25,10 @@ def migrate_postgres(connection: Connection) -> None:
     if revision_table is not None:
         revision = connection.exec_driver_sql("SELECT max(revision) FROM repolens_schema_revisions").scalar_one()
         if revision == SCHEMA_REVISION:
+            return
+        if revision == 1:
+            initialize_job_queue(connection)
+            _record_revision(connection)
             return
         raise RuntimeError(f"Unsupported RepoLens PostgreSQL schema revision: {revision}")
 
@@ -76,6 +81,11 @@ def migrate_postgres(connection: Connection) -> None:
             applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    initialize_job_queue(connection)
+    _record_revision(connection)
+
+
+def _record_revision(connection: Connection) -> None:
     connection.execute(
         text("INSERT INTO repolens_schema_revisions (revision) VALUES (:revision)"),
         {"revision": SCHEMA_REVISION},

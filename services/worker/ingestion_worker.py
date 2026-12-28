@@ -7,13 +7,13 @@ import hashlib
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Callable
 from urllib.parse import urlsplit
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
+from packages.db.jobs import JobClaim
 
 from packages.db.models import (
-    AnalysisRun, AuditRun, CodeChunk, Dependency, File, FileContent, Repository,
+    AnalysisRun, AuditRun, BackgroundJob, CodeChunk, Dependency, File, FileContent, Repository,
     RepositoryVersion, Symbol, generate_uuid_str,
 )
 from packages.code_intel.chunking.chunker import ASTAwareChunker
@@ -29,33 +29,6 @@ MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_AST_RECORDS = 60_000  # symbols, references and import records held while resolving the graph
 MAX_INDEX_CHUNKS = 12_000
 MAX_EMBEDDING_VALUES = 8_000_000
-
-class EventBroker:
-    """Pub/Sub Event Broker for real-time progress updates."""
-    _listeners: Dict[str, List[Callable[[dict], None]]] = {}
-
-    @classmethod
-    def subscribe(cls, analysis_run_id: str, listener: Callable[[dict], None]):
-        if analysis_run_id not in cls._listeners:
-            cls._listeners[analysis_run_id] = []
-        cls._listeners[analysis_run_id].append(listener)
-
-    @classmethod
-    def unsubscribe(cls, analysis_run_id: str, listener: Callable[[dict], None]):
-        if analysis_run_id in cls._listeners:
-            listeners = cls._listeners[analysis_run_id]
-            listeners.remove(listener)
-            if not listeners:
-                del cls._listeners[analysis_run_id]
-
-    @classmethod
-    def publish(cls, analysis_run_id: str, data: dict):
-        if analysis_run_id in cls._listeners:
-            for listener in cls._listeners[analysis_run_id]:
-                try:
-                    listener(data)
-                except Exception:
-                    pass
 
 def validate_github_url(url: str) -> bool:
     """Validate that URL points safely to a public Git remote."""
@@ -76,19 +49,26 @@ def validate_github_url(url: str) -> bool:
 
 async def emit_progress(
     session: AsyncSession,
-    analysis_run: AnalysisRun,
+    analysis_run: AnalysisRun | AuditRun,
     step: str,
     progress: float,
-    details: str
+    details: str,
+    *,
+    job: JobClaim | None = None,
+    fenced: bool = False,
 ):
-    """Update DB record and broadcast live progress event via EventBroker."""
+    """Commit progress and atomically release terminal jobs."""
+    if job is not None:
+        if not fenced:
+            await job.fence(session)
+        if step in {"COMPLETED", "FAILED"}:
+            await job.finish(session)
+    if step == "COMPLETED":
+        analysis_run.error_log = None
     analysis_run.current_step = step
     analysis_run.progress_percentage = progress
-    analysis_run.step_details = details
+    analysis_run.step_details = details[:2000]
     await session.commit()
-
-    EventBroker.publish(analysis_run.id, run_progress(analysis_run, "analysis_run_id"))
-
 
 def run_progress(run: AnalysisRun | AuditRun, id_key: str) -> dict:
     return {
@@ -106,27 +86,38 @@ def parse_repo_owner_name(github_url: str) -> tuple[str, str]:
     return owner, name
 
 async def run_ingestion_pipeline(
-    analysis_run_id: str, session: AsyncSession, *, commit_sha: str | None = None,
+    analysis_run_id: str, session: AsyncSession, *, commit_sha: str | None = None, job: JobClaim | None = None,
 ) -> None:
     """Build draft records in memory and publish them together on completion."""
-    claim = await session.execute(
-        update(AnalysisRun)
-        .where(AnalysisRun.id == analysis_run_id, AnalysisRun.status == "QUEUED")
-        .values(status="IN_PROGRESS", started_at=datetime.now(timezone.utc))
-        .returning(AnalysisRun.repository_version_id)
-    )
-    version_id = claim.scalar_one_or_none()
-    if version_id is None:
-        await session.rollback()
-        return
+    if job is None:
+        claim = await session.execute(
+            update(AnalysisRun)
+            .where(
+                AnalysisRun.id == analysis_run_id, AnalysisRun.status == "QUEUED",
+                ~select(BackgroundJob.id).where(BackgroundJob.analysis_run_id == analysis_run_id).exists(),
+            )
+            .values(status="IN_PROGRESS", started_at=datetime.now(timezone.utc))
+            .returning(AnalysisRun.id)
+        )
+        if claim.scalar_one_or_none() is None:
+            await session.rollback()
+            return
 
     run = await session.get(AnalysisRun, analysis_run_id)
+    version_id = run.repository_version_id
     version = await session.get(RepositoryVersion, version_id)
     temp_dir: Path | None = None
+
+    async def progress(step, percent, details, *, fenced=False):
+        if job is None:
+            await emit_progress(session, run, step, percent, details)
+        else:
+            await emit_progress(session, run, step, percent, details, job=job, fenced=fenced)
+
     try:
         repo = await session.get(Repository, version.repository_id)
         version.status = "IN_PROGRESS"
-        await emit_progress(session, run, "CLONING", 10.0, f"Cloning repository {repo.github_url}...")
+        await progress("CLONING", 10.0, f"Cloning repository {repo.github_url}...")
         temp_dir = Path(tempfile.mkdtemp(prefix=f"repolens_{analysis_run_id}_"))
         if commit_sha:
             await run_git("init", "--quiet", cwd=temp_dir, timeout=10)
@@ -143,12 +134,16 @@ async def run_ingestion_pipeline(
         if len(commit_hash) != 40 or any(char not in "0123456789abcdef" for char in commit_hash):
             raise RuntimeError("Git did not return a valid commit hash")
 
-        await emit_progress(session, run, "FILTERING", 25.0, "Scanning files & applying security filters...")
+        pin_branch = job is not None and commit_sha is None
+        if pin_branch:
+            await job.fence(session)
+            await job.pin_commit(session, commit_hash)
+        await progress("FILTERING", 25.0, "Scanning files & applying security filters...", fenced=pin_branch)
         scanned = scan_repository_files(temp_dir, max_files=MAX_INDEXED_FILES, max_source_bytes=MAX_SOURCE_BYTES)
         if not scanned:
             raise RuntimeError("No indexable source files found")
 
-        await emit_progress(session, run, "PARSING", 40.0, f"Discovered {len(scanned)} source files.")
+        await progress("PARSING", 40.0, f"Discovered {len(scanned)} source files.")
         files: list[File] = []
         contents: list[FileContent] = []
         symbols: list[Symbol] = []
@@ -186,12 +181,12 @@ async def run_ingestion_pipeline(
                         metadata_json=json.dumps(symbol.metadata, default=str) if symbol.metadata else None,
                     ))
             if index % progress_interval == 0 or index == len(scanned):
-                await emit_progress(
-                    session, run, "PARSING", round(40 + index / len(scanned) * 25, 1),
+                await progress(
+                    "PARSING", round(40 + index / len(scanned) * 25, 1),
                     f"Parsed {index}/{len(scanned)} files ({len(symbols)} symbols extracted).",
                 )
 
-        await emit_progress(session, run, "GRAPH_BUILDING", 70.0, "Resolving dependency relationships...")
+        await progress("GRAPH_BUILDING", 70.0, "Resolving dependency relationships...")
         resolved = DependencyGraphBuilder(contexts).resolve_dependencies(
             symbol_db_map=symbol_ids, file_db_map=file_ids,
         )
@@ -203,7 +198,7 @@ async def run_ingestion_pipeline(
             for edge in resolved if edge.caller_symbol_id and edge.callee_symbol_id and edge.file_id
         ]
 
-        await emit_progress(session, run, "EMBEDDING", 78.0, "Preparing code chunks...")
+        await progress("EMBEDDING", 78.0, "Preparing code chunks...")
         context_by_path = {context.file_path: context for context in contexts}
         provider = get_embedding_provider()
         chunks = []
@@ -216,13 +211,15 @@ async def run_ingestion_pipeline(
                 raise RepositoryBudgetExceeded(f"Repository exceeds {MAX_INDEX_CHUNKS} code chunks")
             if len(chunks) * provider.dimension > MAX_EMBEDDING_VALUES:
                 raise RepositoryBudgetExceeded(f"Repository exceeds {MAX_EMBEDDING_VALUES} embedding values")
-        await emit_progress(session, run, "EMBEDDING", 82.0, f"Embedding {len(chunks)} code chunks...")
+        await progress("EMBEDDING", 82.0, f"Embedding {len(chunks)} code chunks...")
         vectors = await asyncio.to_thread(
             provider.embed_documents, [(chunk.metadata_title, chunk.content) for chunk in chunks],
         )
         validate_vectors(vectors, len(chunks), provider.dimension)
 
-        await emit_progress(session, run, "FINALIZING", 95.0, "Publishing repository snapshot...")
+        await progress("FINALIZING", 95.0, "Publishing repository snapshot...")
+        if job is not None:
+            await job.fence(session)
         session.add_all(files)
         await session.flush()
         session.add_all(contents)
@@ -248,13 +245,16 @@ async def run_ingestion_pipeline(
         version.embedding_provider = provider.provider_id
         run.status = "COMPLETED"
         run.completed_at = now
-        await emit_progress(
-            session, run, "COMPLETED", 100.0,
+        await progress(
+            "COMPLETED", 100.0,
             f"Indexed {len(files)} files, {len(symbols)} symbols, {len(dependencies)} edges, and {len(chunks)} chunks.",
+            fenced=True,
         )
 
     except (Exception, asyncio.CancelledError) as exc:
         await session.rollback()
+        if job is not None:
+            raise
         run = await session.get(AnalysisRun, analysis_run_id)
         version = await session.get(RepositoryVersion, version_id)
         version.status = "FAILED"

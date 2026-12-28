@@ -5,7 +5,6 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from apps.api.app.main import app
-from apps.api.app.api.v1 import repositories
 from packages.db.models import (
     AnalysisRun,
     AuditRun,
@@ -19,13 +18,8 @@ from packages.db.models import (
 from packages.db.session import AsyncSessionLocal, init_db
 
 
-async def test_ingest_submissions_get_independent_drafts(monkeypatch):
+async def test_ingest_submissions_get_independent_drafts():
     await init_db()
-
-    async def leave_queued(*_):
-        pass
-
-    monkeypatch.setattr(repositories, "run_ingestion_pipeline", leave_queued)
     repository_url = f"https://github.com/{uuid4().hex}/repo"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         first = await client.post("/api/v1/repositories/ingest", json={"github_url": repository_url})

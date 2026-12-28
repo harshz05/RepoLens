@@ -4,7 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Optional, List, Any
 from sqlalchemy import (
-    String, Text, Integer, Float, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, Numeric
+    String, Text, Integer, Float, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, Numeric, CheckConstraint
 )
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -118,6 +118,42 @@ class AnalysisRun(Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     repository_version: Mapped["RepositoryVersion"] = relationship("RepositoryVersion", back_populates="analysis_runs")
+
+
+class QueueAdmission(Base):
+    __tablename__ = "queue_admission"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
+class BackgroundJob(Base):
+    """Active work only. The domain run retains progress and terminal status."""
+
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "(analysis_run_id IS NOT NULL AND audit_run_id IS NULL) OR "
+            "(analysis_run_id IS NULL AND audit_run_id IS NOT NULL)",
+            name="ck_background_jobs_one_run",
+        ),
+        Index("idx_background_jobs_available", "available_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid_str)
+    analysis_run_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("analysis_runs.id", ondelete="CASCADE"), unique=True,
+    )
+    audit_run_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("audit_runs.id", ondelete="CASCADE"), unique=True,
+    )
+    commit_sha: Mapped[Optional[str]] = mapped_column(String(40))
+    enable_ai_review: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    claim_token: Mapped[Optional[str]] = mapped_column(String(36))
+    # Database epoch seconds. A pending job is due at this time; a claimed job expires at it.
+    available_at: Mapped[float] = mapped_column(Float, nullable=False)
+
 
 class ImpactReport(Base):
     __tablename__ = "impact_reports"

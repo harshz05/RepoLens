@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   GitBranch,
   GitCompareArrows,
@@ -111,6 +111,8 @@ export default function CommandCenter() {
     details: string;
     logs: string[];
   } | null>(null);
+  const ingestionStream = useRef<EventSource | null>(null);
+  useEffect(() => () => ingestionStream.current?.close(), []);
 
   // Fetch all repositories
   const fetchRepositories = async () => {
@@ -173,12 +175,14 @@ export default function CommandCenter() {
       setProgressData({
         step: "QUEUED",
         progress: 5,
-        details: "Ingestion task queued in worker pool...",
-        logs: ["Task queued in asynchronous background broker..."],
+        details: "Waiting for an ingestion worker...",
+        logs: ["Ingestion queued."],
       });
 
       // Connect to SSE stream
       const eventSource = new EventSource(`${API_BASE}/api/v1/repositories/events/${data.analysis_run_id}`);
+      ingestionStream.current?.close();
+      ingestionStream.current = eventSource;
 
       eventSource.onmessage = (event) => {
         const eventData = JSON.parse(event.data);
@@ -186,11 +190,13 @@ export default function CommandCenter() {
           step: eventData.step,
           progress: eventData.progress,
           details: eventData.details,
-          logs: prev ? [...prev.logs, `[${new Date().toLocaleTimeString()}] ${eventData.details}`] : [eventData.details],
+          logs: prev && prev.details === eventData.details ? prev.logs :
+            [...(prev?.logs ?? []), `[${new Date().toLocaleTimeString()}] ${eventData.details}`].slice(-120),
         }));
 
         if (eventData.step === "COMPLETED" || eventData.step === "FAILED") {
           eventSource.close();
+          ingestionStream.current = null;
           setIsSubmitting(false);
           fetchRepositories();
           if (eventData.step === "COMPLETED") {
@@ -200,8 +206,11 @@ export default function CommandCenter() {
       };
 
       eventSource.onerror = () => {
-        eventSource.close();
-        setIsSubmitting(false);
+        if (eventSource.readyState === EventSource.CLOSED) {
+          ingestionStream.current = null;
+          setErrorMsg("Could not open ingestion progress.");
+          setIsSubmitting(false);
+        }
       };
     } catch (err: any) {
       setErrorMsg(err.message || "An unexpected error occurred");

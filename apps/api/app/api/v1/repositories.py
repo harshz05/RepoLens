@@ -5,7 +5,7 @@ from io import StringIO
 from uuid import uuid4
 from typing import List, Dict, Optional
 from urllib.parse import urlsplit
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncSession
 from sqlalchemy.orm import raiseload
@@ -13,6 +13,7 @@ from sqlalchemy import select, func, desc, or_, case
 from sqlalchemy.exc import IntegrityError
 
 from packages.db.session import get_async_session, AsyncSessionLocal
+from packages.db.jobs import QueueFull, enqueue_job, reserve_queue_capacity
 from packages.db.snapshots import latest_completed_snapshot
 from packages.db.models import (
     Repository,
@@ -34,11 +35,8 @@ from services.worker.ingestion_worker import (
     run_progress,
     validate_github_url,
     parse_repo_owner_name,
-    run_ingestion_pipeline,
     reindex_repository_version,
-    EventBroker,
 )
-from services.worker.audit_worker import run_audit_pipeline
 from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
 from packages.code_intel.retrieval.semantic_search import SemanticBudgetExceeded
 from packages.code_intel.rag.service import CodebaseRAGService
@@ -115,12 +113,11 @@ async def _latest_snapshot_audit(db: AsyncSession, version_id: str) -> AuditRun 
 @router.post("/ingest", response_model=IngestRepositoryResponse, status_code=status.HTTP_201_CREATED)
 async def ingest_repository(
     payload: IngestRepositoryRequest,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_async_session)
 ):
     """
     Ingest a public GitHub repository asynchronously.
-    Validates URL, initializes DB records, and launches ingestion worker background task.
+    Validate the URL and persist the request for an independent worker.
     """
     url = payload.github_url.strip()
     if not validate_github_url(url):
@@ -130,6 +127,7 @@ async def ingest_repository(
         )
 
     owner, name = parse_repo_owner_name(url)
+    await _reserve_job_capacity(db)
 
     # Check or create Repository
     stmt = select(Repository).where(Repository.owner == owner, Repository.name == name)
@@ -173,17 +171,10 @@ async def ingest_repository(
         step_details="Analysis run queued...",
     )
     db.add(analysis_run)
+    await db.flush()
+    await enqueue_job(db, analysis_run_id=analysis_run.id,
+                      commit_sha=payload.commit_sha.lower() if payload.commit_sha else None)
     await db.commit()
-
-    # Helper function for background task with standalone session
-    async def worker_task(run_id: str):
-        async with AsyncSessionLocal() as bg_session:
-            if payload.commit_sha is None:
-                await run_ingestion_pipeline(run_id, bg_session)
-            else:
-                await run_ingestion_pipeline(run_id, bg_session, commit_sha=payload.commit_sha.lower())
-
-    background_tasks.add_task(worker_task, analysis_run.id)
 
     return IngestRepositoryResponse(
         repository_id=repo.id,
@@ -192,8 +183,17 @@ async def ingest_repository(
         owner=owner,
         name=name,
         status="QUEUED",
-        message="Repository ingestion started successfully."
+        message="Repository ingestion queued successfully."
     )
+
+
+async def _reserve_job_capacity(db: AsyncSession) -> None:
+    try:
+        await reserve_queue_capacity(db)
+    except QueueFull as exc:
+        raise HTTPException(status_code=503, detail="The job queue is full. Try again shortly.",
+                            headers={"Retry-After": "5"}) from exc
+
 
 @router.get("", response_model=List[RepositorySummarySchema])
 async def list_repositories(db: AsyncSession = Depends(get_async_session)):
@@ -966,44 +966,36 @@ async def stream_analysis_events(analysis_run_id: str):
 async def _stream_run_progress(
     model: type[AnalysisRun] | type[AuditRun], run_id: str, id_key: str,
 ) -> StreamingResponse:
-    async with AsyncSessionLocal() as session:
-        if await session.get(model, run_id, options=[raiseload("*")]) is None:
-            raise HTTPException(status_code=404, detail="Run not found")
+    async def current_progress():
+        async with AsyncSessionLocal() as session:
+            run = await session.get(model, run_id, options=[raiseload("*")])
+            return run_progress(run, id_key) if run is not None else None
+
+    initial = await current_progress()
+    if initial is None:
+        raise HTTPException(status_code=404, detail="Run not found")
 
     async def event_generator():
-        queue: asyncio.Queue = asyncio.Queue()
-
-        def listener(data: dict):
-            queue.put_nowait(data)
-
-        EventBroker.subscribe(run_id, listener)
-        try:
-            async with AsyncSessionLocal() as session:
-                run = await session.get(model, run_id, options=[raiseload("*")])
-                if run is None:
-                    return
-                latest = run_progress(run, id_key)
-
-            yield f"data: {json.dumps(latest)}\n\n"
-            if latest["step"] in ("COMPLETED", "FAILED"):
-                return
-
-            while True:
-                try:
-                    data = await asyncio.wait_for(queue.get(), timeout=15)
-                except TimeoutError:
-                    yield ": heartbeat\n\n"
-                    continue
-                if data["step"] not in ("COMPLETED", "FAILED") and data["progress"] <= latest["progress"]:
-                    continue
-                latest = data
+        data = initial
+        previous = None
+        loop = asyncio.get_running_loop()
+        heartbeat_at = loop.time() + 15
+        while data is not None:
+            state = (data["step"], data["progress"], data["details"])
+            if state != previous:
                 yield f"data: {json.dumps(data)}\n\n"
-                if data.get("step") in ("COMPLETED", "FAILED"):
-                    break
-        finally:
-            EventBroker.unsubscribe(run_id, listener)
+                previous = state
+                heartbeat_at = loop.time() + 15
+            elif loop.time() >= heartbeat_at:
+                yield ": heartbeat\n\n"
+                heartbeat_at = loop.time() + 15
+            if data["step"] in ("COMPLETED", "FAILED"):
+                return
+            await asyncio.sleep(1)
+            data = await current_progress()
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(event_generator(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 # --- Milestone 4 Endpoints: Security & Code Quality Audit ---
 
@@ -1011,13 +1003,13 @@ async def _stream_run_progress(
 async def trigger_repository_audit(
     id: str,
     payload: Optional[AuditTriggerRequest] = None,
-    background_tasks: BackgroundTasks = BackgroundTasks(),
     db: AsyncSession = Depends(get_async_session),
 ):
     """
     Trigger an asynchronous security and code-quality audit against the latest repository version.
     """
     enable_ai = payload.enable_ai_review if payload else False
+    await _reserve_job_capacity(db)
 
     stmt = select(Repository).where(Repository.id == id)
     res = await db.execute(stmt)
@@ -1038,13 +1030,9 @@ async def trigger_repository_audit(
         step_details="Audit queued...",
     )
     db.add(audit_run)
+    await db.flush()
+    await enqueue_job(db, audit_run_id=audit_run.id, enable_ai_review=enable_ai)
     await db.commit()
-
-    async def audit_task(run_id: str, ai_flag: bool):
-        async with AsyncSessionLocal() as bg_session:
-            await run_audit_pipeline(run_id, bg_session, enable_ai_review=ai_flag)
-
-    background_tasks.add_task(audit_task, audit_run.id, enable_ai)
 
     return AuditRunResponse(
         audit_run_id=audit_run.id,

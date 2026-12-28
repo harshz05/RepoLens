@@ -9,7 +9,7 @@ Welcome to the **RepoLens** developer guide. This document outlines setup instru
 - **Python:** 3.12+
 - **Node.js:** 20+ / 22+
 - **Git:** Installed and available on system PATH.
-- **Docker & Docker Compose (Optional for local containerized dev):** PostgreSQL 16 + pgvector & Redis 7.
+- **Docker & Docker Compose (optional):** PostgreSQL 16 with pgvector. The Compose Redis service is unused by RepoLens jobs.
 
 ---
 
@@ -34,6 +34,16 @@ Install Python dependencies and launch the FastAPI gateway server:
 pip install -r requirements.txt
 python -m uvicorn apps.api.app.main:app --reload --port 8000
 ```
+
+Start the worker from the repository root in a separate terminal:
+
+```bash
+python -m services.worker.runner
+```
+
+Set the same `DATABASE_URL` for both processes. With SQLite, use the same file via an absolute path or run both from the repository root. A memory-only SQLite URL cannot share work between processes. Export Python service environment variables in both terminals or configure the process launcher to load them. The root `npm run dev` script starts the API, worker, and web app together.
+
+The queue admits 100 active jobs by default and returns HTTP 503 with a retry hint when full. `REPOLENS_JOB_MAX_ATTEMPTS` defaults to three. `REPOLENS_JOB_LEASE_SECONDS` defaults to 120. `REPOLENS_WORKER_CONCURRENCY` defaults to one slot per SQLite worker process or two per PostgreSQL worker process. Stop old API and worker processes before upgrading from Batch 2. The migration preserves completed evidence and fails legacy unfinished runs whose callback inputs cannot be recovered. Resubmit those runs after restarting both services.
 
 ---
 
@@ -73,7 +83,7 @@ Set `PLAYWRIGHT_CHANNEL=chrome` in your shell to use an installed Chrome browser
 
 ### Live M4 release smoke
 
-The live suite starts FastAPI and the production Next.js server, clones public Flask and Ky repositories, and runs the workflow in Chromium. It uses local embeddings and does not call Gemini. Have ports 8000 and 3100 available, and use a fresh database path for each run. Run these PowerShell commands from `apps/web`.
+The live suite starts FastAPI, the independent worker, and the production Next.js server. It clones public Flask and Ky repositories and uses local embeddings. Have ports 8000 and 3100 available, and use a fresh database path for each run. Run these PowerShell commands from `apps/web`.
 
 ```powershell
 $env:NEXT_PUBLIC_API_URL = "http://localhost:8000"
@@ -88,7 +98,7 @@ Leave `PLAYWRIGHT_CHANNEL` unset to use the Playwright-installed Chromium. GitHu
 
 ### Live M5 change-impact smoke
 
-Use the same setup with a fresh temporary database. Run `npx playwright test --config playwright.live.config.ts m5-impact.live.ts --reporter=list` to ingest two pinned commits each from Flask and Ky, compare both pairs, render their recorded impact paths, and open an exact source citation from impact chat. The test records cold comparison and cached response timings. Remove only the temporary database created for the run after Playwright has stopped both servers.
+Use the same setup with a fresh temporary database. Run `npx playwright test --config playwright.live.config.ts m5-impact.live.ts --reporter=list` to ingest two pinned commits each from Flask and Ky, compare both pairs, render their recorded impact paths, and open an exact source citation from impact chat. The test records cold comparison and cached response timings. Remove only the temporary database created for the run after Playwright has stopped the servers and worker.
 
 ## 6. Configuration Notes
 
@@ -98,7 +108,7 @@ Use the same setup with a fresh temporary database. Run `npx playwright test --c
 
 ## 7. Continuous Integration
 
-`.github/workflows/ci.yml` runs the backend suite on SQLite and runs the frontend production build, TypeScript check, and Chromium regressions on every push to `main` and on pull requests.
+`.github/workflows/ci.yml` runs the SQLite backend suite, PostgreSQL 16 integration suite, frontend production build, TypeScript check, and Chromium regressions on pushes to `main` and `m6/**` and on pull requests.
 
 ---
 *End of Development Guide*

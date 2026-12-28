@@ -11,7 +11,13 @@ python -m pip install -r requirements.txt
 python -m uvicorn apps.api.app.main:app --port 8000
 ```
 
-In a second terminal, start the web workspace.
+In a second terminal at the repository root, start the worker. Use the same database configuration as the API.
+
+```bash
+python -m services.worker.runner
+```
+
+In a third terminal, start the web workspace.
 
 ```bash
 cd apps/web
@@ -28,6 +34,6 @@ Open [the workspace](http://localhost:3000), enter a GitHub or GitLab HTTPS URL 
 - Ask a codebase question and follow a citation into its producing snapshot. A Gemini key enables hosted embedding and chat requests. Without it, the local provider uses deterministic token vectors and template answers. Gemini audit advice is a separate opt-in.
 - Index two full commit SHAs for the same repository, then open **Change Impact**. Compare the snapshots, inspect direct and transitive consumers, and open the exact source behind a path or an impact chat citation.
 
-Tree-sitter symbol extraction supports Python, TypeScript, TSX, and JavaScript. Static graph resolution covers common local call and import patterns. Dynamic dispatch, package aliases, and data-flow analysis remain limited or unsupported. The workers and progress broker run in the local API process.
+Tree-sitter symbol extraction supports Python, TypeScript, TSX, and JavaScript. Static graph resolution covers common local call and import patterns. Dynamic dispatch, package aliases, and data-flow analysis remain limited or unsupported. Ingestion and audit jobs wait in the database until a worker claims them. The API streams the current persisted progress.
 
 [Architecture](docs/ARCHITECTURE.md) · [Engineering decisions](docs/ARCHITECTURE_DECISIONS.md) · [Learning guide](docs/PROJECT_LEARNING_GUIDE.md) · [Changelog](docs/CHANGELOG.md)

@@ -4,9 +4,10 @@
   "private": true,
   "description": "RepoLens — AI Codebase Intelligence Platform",
   "scripts": {
-    "dev": "concurrently \"npm run dev:api\" \"npm run dev:web\"",
+    "dev": "concurrently \"npm run dev:api\" \"npm run dev:worker\" \"npm run dev:web\"",
     "dev:web": "npm --prefix apps/web run dev",
     "dev:api": "python -m uvicorn apps.api.app.main:app --reload --port 8000",
+    "dev:worker": "python -m services.worker.runner",
     "build:web": "npm --prefix apps/web run build",
     "test:backend": "pytest tests/",
     "docker:up": "docker compose -f infrastructure/docker/docker-compose.yml up -d",

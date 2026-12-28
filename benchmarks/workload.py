@@ -139,7 +139,7 @@ async def benchmark(args, work):
     from apps.api.app.main import app
     from packages.db.models import AnalysisRun, ImpactReport, Repository, RepositoryVersion
     from packages.db.session import AsyncSessionLocal, engine, init_db
-    from services.worker.ingestion_worker import EventBroker, run_ingestion_pipeline
+    from services.worker import ingestion_worker
 
     if args.repo:
         if not args.base or not args.target:
@@ -166,17 +166,17 @@ async def benchmark(args, work):
                 stages = []
                 started = time.perf_counter()
 
-                def record_stage(update):
-                    if not stages or stages[-1]["step"] != update["step"]:
-                        stages.append({"step": update["step"], "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)})
+                original_emit = ingestion_worker.emit_progress
 
-                EventBroker.subscribe(run.id, record_stage)
-                try:
+                async def record_stage(session, run, step, percent, details, **kwargs):
+                    await original_emit(session, run, step, percent, details, **kwargs)
+                    if not stages or stages[-1]["step"] != step:
+                        stages.append({"step": step, "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)})
+
+                with patch.object(ingestion_worker, "emit_progress", record_stage):
                     _, timing = await measurements.run(
-                        lambda: run_ingestion_pipeline(run.id, session, commit_sha=sha), 1,
+                        lambda: ingestion_worker.run_ingestion_pipeline(run.id, session, commit_sha=sha), 1,
                     )
-                finally:
-                    EventBroker.unsubscribe(run.id, record_stage)
                 if run.status != "COMPLETED":
                     raise RuntimeError(run.error_log)
                 ingestion.append({**timing, "stage_events": stages})

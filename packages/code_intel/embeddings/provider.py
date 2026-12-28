@@ -17,6 +17,10 @@ class EmbeddingProviderError(RuntimeError):
     """An embedding request failed or produced an unusable vector set."""
 
 
+class EmbeddingUnavailable(EmbeddingProviderError):
+    """The embedding service remained unavailable after request-level retries."""
+
+
 def validate_vectors(vectors: List[List[float]], count: int, dimension: int) -> None:
     if len(vectors) != count or any(
         not isinstance(vector, list) or len(vector) != dimension or any(
@@ -161,7 +165,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
                     raise EmbeddingProviderError(f"Gemini embedding request failed (HTTP {resp.status_code})")
             if attempt + 1 < self.MAX_RETRIES:
                 time.sleep(2 ** attempt)
-        raise EmbeddingProviderError("Gemini embedding request failed after retries")
+        raise EmbeddingUnavailable("Gemini embedding request failed after retries")
 
 
 class DeterministicLocalEmbeddingProvider(BaseEmbeddingProvider):

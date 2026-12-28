@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, AsyncSessio
 from packages.db.models import Base
 from packages.db.snapshot_migration import allow_repeat_snapshots
 from packages.db.postgres_migration import migrate_postgres
+from packages.db.job_migration import initialize_job_queue
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./repolens_dev.db")
 
@@ -43,6 +44,7 @@ async def initialize_database(database_engine: AsyncEngine) -> None:
         await conn.run_sync(Base.metadata.create_all)
         if conn.dialect.name == "sqlite":
             await conn.run_sync(_upgrade_sqlite)
+        await conn.run_sync(initialize_job_queue)
 
 
 def _upgrade_sqlite(connection: Connection) -> None:
