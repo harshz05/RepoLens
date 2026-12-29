@@ -321,17 +321,27 @@ async def test_repeated_ingestion_retains_evidence_and_rolls_back_failed_publica
 
     clone_failure_id, _ = await run_attempt(branch="nonexistent")
     publication_failure_id, failed_run_id = await run_attempt(fail_publication=True)
+    from packages.code_intel.embeddings.provider import DeterministicLocalEmbeddingProvider, EmbeddingUnavailable
+
+    class OutageProvider(DeterministicLocalEmbeddingProvider):
+        def embed_documents(self, items):
+            raise EmbeddingUnavailable("Simulated provider unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr("services.worker.ingestion_worker.get_embedding_provider", OutageProvider)
+        outage_id, outage_run_id = await run_attempt()
     with monkeypatch.context() as budget:
         budget.setattr("services.worker.ingestion_worker.MAX_EMBEDDING_VALUES", 0)
         budget_failure_id, budget_run_id = await run_attempt()
     async with AsyncSessionLocal() as session:
         assert (await latest_completed_snapshot(session, repo_id)).id == original_id
-        for version_id in (clone_failure_id, publication_failure_id, budget_failure_id):
+        for version_id in (clone_failure_id, publication_failure_id, budget_failure_id, outage_id):
             failed = await session.get(RepositoryVersion, version_id)
             assert failed.status == "FAILED"
             assert await session.scalar(select(File.id).where(File.repository_version_id == version_id)) is None
         assert (await session.get(AnalysisRun, failed_run_id)).error_log == "publication failed"
         assert "embedding values" in (await session.get(AnalysisRun, budget_run_id)).error_log
+        assert "provider unavailable" in (await session.get(AnalysisRun, outage_run_id)).error_log
 
     replacement_id, run_id = await run_attempt()
     async with AsyncSessionLocal() as session:

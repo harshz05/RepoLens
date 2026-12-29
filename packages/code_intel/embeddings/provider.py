@@ -6,6 +6,7 @@ import time
 import httpx
 from abc import ABC, abstractmethod
 from typing import List, Tuple, Optional
+from packages.code_intel.gemini import GeminiFailure, RETRYABLE_STATUSES, model_id
 
 EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "models/gemini-embedding-2")
 EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", "768"))
@@ -22,7 +23,7 @@ class EmbeddingUnavailable(EmbeddingProviderError):
 
 
 def validate_vectors(vectors: List[List[float]], count: int, dimension: int) -> None:
-    if len(vectors) != count or any(
+    if not isinstance(vectors, list) or len(vectors) != count or any(
         not isinstance(vector, list) or len(vector) != dimension or any(
             type(value) not in (int, float) or not -3.4028234663852886e38 <= value <= 3.4028234663852886e38
             for value in vector
@@ -115,10 +116,13 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
     provider_id = "gemini"
 
     def __init__(self, api_key: str, model_name: str = EMBEDDING_MODEL_NAME, dimension: int = EMBEDDING_DIMENSION):
-        super().__init__(model_name, dimension)
+        try:
+            clean_model = model_id(model_name)
+        except GeminiFailure:
+            raise EmbeddingProviderError("Invalid Gemini embedding model configuration") from None
+        super().__init__(f"models/{clean_model}", dimension)
         self.api_key = api_key
         # Clean model name for REST endpoint if prefixed with models/
-        clean_model = model_name if not model_name.startswith("models/") else model_name[len("models/"):]
         self.endpoint_url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:batchEmbedContents"
 
     def _embed_formatted_batch(self, formatted_texts: List[str]) -> List[List[float]]:
@@ -149,10 +153,11 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
     def _execute_request_with_retry(self, payload: dict, expected_count: int) -> List[List[float]]:
         for attempt in range(self.MAX_RETRIES):
             try:
-                with httpx.Client(timeout=30.0) as client:
+                with httpx.Client(timeout=10.0) as client:
                     resp = client.post(self.endpoint_url, json=payload, headers={"x-goog-api-key": self.api_key})
-            except httpx.RequestError:
+            except httpx.RequestError as exc:
                 resp = None
+                reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "network error"
             if resp is not None:
                 if resp.status_code == 200:
                     try:
@@ -161,11 +166,12 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
                         raise EmbeddingProviderError("Gemini returned malformed embeddings") from None
                     validate_vectors(vectors, expected_count, self.dimension)
                     return [normalize_l2(vector) for vector in vectors]
-                if resp.status_code not in (429, 503):
+                if resp.status_code not in RETRYABLE_STATUSES:
                     raise EmbeddingProviderError(f"Gemini embedding request failed (HTTP {resp.status_code})")
+                reason = f"HTTP {resp.status_code}"
             if attempt + 1 < self.MAX_RETRIES:
                 time.sleep(2 ** attempt)
-        raise EmbeddingUnavailable("Gemini embedding request failed after retries")
+        raise EmbeddingUnavailable(f"Gemini embedding request failed after retries ({reason})")
 
 
 class DeterministicLocalEmbeddingProvider(BaseEmbeddingProvider):
@@ -176,6 +182,8 @@ class DeterministicLocalEmbeddingProvider(BaseEmbeddingProvider):
     provider_id = "deterministic"
 
     def __init__(self, model_name: str = LOCAL_EMBEDDING_MODEL, dimension: int = EMBEDDING_DIMENSION):
+        if model_name != LOCAL_EMBEDDING_MODEL:
+            raise ValueError("Deterministic embeddings require their own model identity")
         super().__init__(model_name, dimension)
 
     def _embed_formatted_batch(self, formatted_texts: List[str]) -> List[List[float]]:

@@ -283,34 +283,34 @@ async def reindex_repository_version(
     """
     provider = provider or get_embedding_provider()
 
-    ver_stmt = select(RepositoryVersion).where(RepositoryVersion.id == version_id)
+    ver_stmt = select(RepositoryVersion).where(
+        RepositoryVersion.id == version_id, RepositoryVersion.status == "COMPLETED",
+    ).with_for_update()
     ver_res = await session.execute(ver_stmt)
     version = ver_res.scalar_one_or_none()
     if not version:
         return 0
 
-    file_stmt = select(File).where(File.repository_version_id == version_id)
-    file_res = await session.execute(file_stmt)
-    files = file_res.scalars().all()
-    file_ids = [f.id for f in files]
-    if not file_ids:
-        return 0
-
-    chunk_stmt = select(CodeChunk).where(CodeChunk.file_id.in_(file_ids))
-    chunk_res = await session.execute(chunk_stmt)
-    chunks = chunk_res.scalars().all()
+    limit = min(MAX_INDEX_CHUNKS, MAX_EMBEDDING_VALUES // provider.dimension)
+    files = select(File.id).where(File.repository_version_id == version_id)
+    chunk_stmt = select(CodeChunk.id, CodeChunk.symbol_fqn, CodeChunk.content).where(
+        CodeChunk.file_id.in_(files)
+    ).limit(limit + 1)
+    chunks = (await session.execute(chunk_stmt)).all()
     if not chunks:
         return 0
+    if len(chunks) > limit:
+        raise RepositoryBudgetExceeded(f"Reindex exceeds the {limit:,}-chunk embedding budget")
 
     # Build doc items
     doc_items = [(f"Chunk {c.id} | {c.symbol_fqn or 'code'}", c.content) for c in chunks]
     embeddings = await asyncio.to_thread(provider.embed_documents, doc_items)
     validate_vectors(embeddings, len(chunks), provider.dimension)
-    for chunk, embedding in zip(chunks, embeddings, strict=True):
-        chunk.embedding = embedding
-        chunk.embedding_model = provider.model_name
-        chunk.embedding_dimension = provider.dimension
-        chunk.embedding_provider = provider.provider_id
+    await session.execute(update(CodeChunk), [
+        dict(id=chunk.id, embedding=embedding, embedding_model=provider.model_name,
+             embedding_dimension=provider.dimension, embedding_provider=provider.provider_id)
+        for chunk, embedding in zip(chunks, embeddings, strict=True)
+    ])
 
     version.embedding_model = provider.model_name
     version.embedding_dimension = provider.dimension

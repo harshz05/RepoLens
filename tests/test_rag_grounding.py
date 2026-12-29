@@ -111,7 +111,10 @@ async def test_citation_validator():
         assert verified[0].symbol_name == "generate_jwt"
 
 @pytest.mark.asyncio
-async def test_codebase_rag_service_chat():
+async def test_codebase_rag_service_chat(monkeypatch):
+    from packages.code_intel.gemini import GeminiFailure
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     provider = get_embedding_provider(dimension=768)
     await init_db()
     suffix = uuid.uuid4().hex[:8]
@@ -193,3 +196,21 @@ async def test_codebase_rag_service_chat():
         assert len(result["citations"]) >= 1
         assert result["citations"][0]["file_path"] == "core/auth.py"
         assert result["session_id"] is not None
+        assert result["generated_by"] == "evidence_summary"
+        assert result["fallback_reason"] == "offline"
+
+        for response, expected, reason in [
+            ('{"evidence_ids":[1]}', "gemini", None),
+            ('{"evidence_ids":[999],"claim":"invented side effect"}', "evidence_summary", "invalid_evidence_selection"),
+            (GeminiFailure("quota_or_rate_limit"), "evidence_summary", "quota_or_rate_limit"),
+        ]:
+            async def hosted(*args, **kwargs):
+                if isinstance(response, GeminiFailure):
+                    raise response
+                return response
+
+            monkeypatch.setattr("packages.code_intel.rag.service.generate_text", hosted)
+            result = await CodebaseRAGService.chat(session, repo.id, "authenticate")
+            assert result["generated_by"] == expected and result["fallback_reason"] == reason
+            assert {item["file_path"] for item in result["citations"]} == {"core/auth.py"}
+            assert "invented side effect" not in result["response"]

@@ -1,6 +1,4 @@
-import os
 import json
-import httpx
 from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -16,9 +14,7 @@ from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
 from packages.code_intel.rag.prompt_builder import PromptBuilder
 from packages.code_intel.rag.citation_validator import CitationValidator
 from packages.code_intel.models import RankedChunk
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-1.5-pro")
+from packages.code_intel.gemini import GeminiFailure, evidence_ids, generate_text
 
 class CodebaseRAGService:
     """
@@ -66,25 +62,45 @@ class CodebaseRAGService:
             expand_graph_context=True,
         )
 
-        # 3. Assemble Grounded Prompt
-        system_instruction = PromptBuilder.build_system_instruction()
-        user_prompt = PromptBuilder.build_user_prompt(message, retrieval_res.chunks)
-
-        # 4. Generate Answer via Gemini or Deterministic Synthesis
-        answer_text = await cls._generate_llm_response(
-            system_instruction=system_instruction,
-            user_prompt=user_prompt,
-            query=message,
-            chunks=retrieval_res.chunks,
+        # Validate evidence before allowing the model to select it.
+        chunks = retrieval_res.chunks
+        references = "\n".join(f"[{c.file_path}:{c.start_line}-{c.end_line}]" for c in chunks)
+        checked = await CitationValidator.extract_and_validate(
+            session, latest_ver.id, references, retrieved_chunks=chunks,
         )
+        coordinates = {(item.file_id, item.start_line, item.end_line): item for item in checked}
+        # Deduplicate identical source ranges before assigning response-local IDs.
+        evidence = {}
+        for chunk in chunks:
+            key = (chunk.file_id, chunk.start_line, chunk.end_line)
+            if key in coordinates:
+                evidence.setdefault(key, (chunk, coordinates[key]))
+        candidates = list(evidence.values())
+        selected = candidates[:3]
+        generated_by = "evidence_summary"
+        fallback_reason = "no_evidence"
+        if candidates:
+            try:
+                raw = await generate_text(
+                    PromptBuilder.build_system_instruction(),
+                    PromptBuilder.build_user_prompt(message, [chunk for chunk, _ in candidates]),
+                    json_output=True,
+                )
+                ids = evidence_ids(raw, len(candidates))
+            except GeminiFailure as exc:
+                fallback_reason = exc.reason
+            else:
+                selected = [candidates[index - 1] for index in ids]
+                generated_by = "gemini" if selected else "evidence_summary"
+                fallback_reason = None if selected else "insufficient_evidence"
 
-        # 5. Extract & Validate Citations against AST Database
-        verified_citations = await CitationValidator.extract_and_validate(
-            session=session,
-            repository_version_id=latest_ver.id,
-            response_text=answer_text,
-            retrieved_chunks=retrieval_res.chunks,
-        )
+        verified_citations = [citation for _, citation in selected]
+        answer_text = "\n\n".join(
+            (f"Indexed symbol `{citation.symbol_name}`" if citation.symbol_name and citation.symbol_name.isidentifier()
+             else "Indexed evidence")
+            + f" at [{citation.file_path}:{citation.start_line}-{citation.end_line}]."
+            for citation in verified_citations
+        ) or "I cannot find evidence for this in the analyzed repository."
 
         # 6. Manage ChatSession
         if not chat_sess:
@@ -123,7 +139,9 @@ class CodebaseRAGService:
             chat_session_id=chat_sess.id,
             role="assistant",
             content=answer_text,
-            retrieved_context_json=json.dumps(serialized_chunks),
+            retrieved_context_json=json.dumps({
+                "chunks": serialized_chunks, "generated_by": generated_by, "fallback_reason": fallback_reason,
+            }),
         )
         session.add(assistant_msg)
         await session.flush()
@@ -158,6 +176,8 @@ class CodebaseRAGService:
             "version_id": latest_ver.id,
             "message_id": assistant_msg.id,
             "response": answer_text,
+            "generated_by": generated_by,
+            "fallback_reason": fallback_reason,
             "citations": saved_citations_data,
             "retrieved_chunks": [
                 {
@@ -189,62 +209,8 @@ class CodebaseRAGService:
         query: str,
         chunks: List[RankedChunk],
     ) -> str:
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-
-        if api_key:
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_CHAT_MODEL}:generateContent?key={api_key}"
-                payload = {
-                    "systemInstruction": {
-                        "parts": [{"text": system_instruction}]
-                    },
-                    "contents": [
-                        {
-                            "role": "user",
-                            "parts": [{"text": user_prompt}]
-                        }
-                    ],
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "maxOutputTokens": 2048,
-                    }
-                }
-                async with httpx.AsyncClient(timeout=45.0) as client:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts", [])
-                            if parts:
-                                return parts[0].get("text", "")
-            except Exception:
-                pass
-
-        # Deterministic Grounded Synthesis (used when GEMINI_API_KEY is not set or during offline testing)
-        if not chunks:
-            return "I cannot find evidence for this in the analyzed repository."
-
-        top_chunk = chunks[0]
-        sym_name = top_chunk.symbol_fqn or top_chunk.file_path
-        lines_str = f"[{top_chunk.file_path}:{top_chunk.start_line}-{top_chunk.end_line}]"
-
-        explanation_parts = [
-            f"Based on the analyzed codebase, `{sym_name}` is defined in {lines_str}.",
-        ]
-
-        if top_chunk.graph_context:
-            if top_chunk.graph_context.callers:
-                callers_text = ", ".join(f"`{c}`" for c in top_chunk.graph_context.callers)
-                explanation_parts.append(f"It is invoked upstream by: {callers_text}.")
-            if top_chunk.graph_context.callees:
-                callees_text = ", ".join(f"`{c}`" for c in top_chunk.graph_context.callees)
-                explanation_parts.append(f"Downstream, it depends on: {callees_text}.")
-
-        # Add secondary citations from subsequent chunks
-        for secondary in chunks[1:3]:
-            sec_lines = f"[{secondary.file_path}:{secondary.start_line}-{secondary.end_line}]"
-            sec_sym = secondary.symbol_fqn or secondary.file_path
-            explanation_parts.append(f"Related logic for `{sec_sym}` is implemented in {sec_lines}.")
-
-        return " ".join(explanation_parts)
+        # Impact chat has its own evidence-ID policy and deterministic summary.
+        try:
+            return await generate_text(system_instruction, user_prompt, json_output=True)
+        except GeminiFailure:
+            return ""

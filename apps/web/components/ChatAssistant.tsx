@@ -55,6 +55,7 @@ interface ChatMessage {
   citations?: Citation[];
   retrieved_chunks?: RetrievedChunk[];
   versionId?: string;
+  generatedBy?: "gemini" | "evidence_summary";
 }
 
 interface ChatAssistantProps {
@@ -144,6 +145,7 @@ export default function ChatAssistant({
           id: data.message_id,
           role: "assistant",
           content: data.response,
+          generatedBy: data.generated_by,
           citations: data.citations,
           retrieved_chunks: data.retrieved_chunks,
           versionId: data.version_id,
@@ -257,6 +259,11 @@ export default function ChatAssistant({
               </div>
 
               {/* Citations Badges */}
+              {msg.generatedBy && (
+                <p className="mt-2 text-xs text-gray-400">
+                  {msg.generatedBy === "gemini" ? "Evidence selected by Gemini" : "Local evidence summary"}
+                </p>
+              )}
               {msg.citations && msg.citations.length > 0 && (
                 <div className="mt-3.5 pt-3 border-t border-white/5">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">

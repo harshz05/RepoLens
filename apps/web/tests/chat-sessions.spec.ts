@@ -54,14 +54,15 @@ test.beforeEach(async ({ page }) => {
 
 test("switching repositories clears the transcript, draft, and session", async ({ page }) => {
   await page.route(`${api}/alpha/chat`, (route) =>
-    route.fulfill({ json: answer("alpha-session", "Alpha answer"), headers: cors }),
+    route.fulfill({ json: { ...answer("alpha-session", "Alpha answer"), generated_by: "evidence_summary" }, headers: cors }),
   );
   await page.route(`${api}/beta/chat`, (route) =>
-    route.fulfill({ json: answer("beta-session", "Beta answer"), headers: cors }),
+    route.fulfill({ json: { ...answer("beta-session", "Beta answer"), generated_by: "gemini" }, headers: cors }),
   );
 
   await send(page, "Question for alpha");
   await expect(page.getByText("Alpha answer")).toBeVisible();
+  await expect(page.getByText("Local evidence summary")).toBeVisible();
   await prompt(page).fill("Unsent alpha draft");
   await page.getByRole("heading", { name: "example/beta" }).click();
 
@@ -76,6 +77,7 @@ test("switching repositories clears the transcript, draft, and session", async (
     session_id: null,
   });
   await expect(page.getByText("Beta answer")).toBeVisible();
+  await expect(page.getByText("Evidence selected by Gemini")).toBeVisible();
 });
 
 test("switching repositories cancels an in-flight chat request", async ({ page }) => {

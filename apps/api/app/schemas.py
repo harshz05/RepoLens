@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 class IngestRepositoryRequest(BaseModel):
@@ -165,6 +165,8 @@ class ChatResponse(BaseModel):
     version_id: str
     message_id: str
     response: str
+    generated_by: Literal["gemini", "evidence_summary"] = "evidence_summary"
+    fallback_reason: str | None = None
     citations: List[CitationSchema]
     retrieved_chunks: List[SearchResultItemSchema]
 

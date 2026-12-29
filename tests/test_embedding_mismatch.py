@@ -7,7 +7,7 @@ from packages.db.session import init_db, AsyncSessionLocal
 from packages.db.models import Repository, RepositoryVersion, File, CodeChunk
 from packages.code_intel.models import EmbeddingVersionMismatchError
 from packages.code_intel.embeddings.provider import (
-    DeterministicLocalEmbeddingProvider, EmbeddingProviderError, GeminiEmbeddingProvider,
+    DeterministicLocalEmbeddingProvider, EmbeddingProviderError,
 )
 from packages.code_intel.retrieval.semantic_search import SemanticSearcher
 from services.worker.ingestion_worker import reindex_repository_version
@@ -100,13 +100,17 @@ async def test_embedding_version_mismatch_detection():
 
         assert updated_ver.embedding_model == active_provider.model_name
         assert updated_ver.embedding_dimension == 768
+        await session.refresh(chunk)
         assert updated_ver.embedding_provider == chunk.embedding_provider == "deterministic"
 
         # Dimensions and model name alone cannot make two providers compatible.
+        class DifferentSpace(DeterministicLocalEmbeddingProvider):
+            provider_id = "other"
+
         with pytest.raises(EmbeddingVersionMismatchError, match="Re-indexing required"):
             await SemanticSearcher.search(
                 session, ver.id, "run application",
-                provider=GeminiEmbeddingProvider("unused", model_name=active_provider.model_name, dimension=768),
+                provider=DifferentSpace(dimension=768),
             )
 
         # Searching now succeeds without raising error

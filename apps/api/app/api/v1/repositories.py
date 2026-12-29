@@ -37,6 +37,8 @@ from services.worker.ingestion_worker import (
     parse_repo_owner_name,
     reindex_repository_version,
 )
+from packages.code_intel.file_filter import RepositoryBudgetExceeded
+from packages.code_intel.models import EmbeddingVersionMismatchError
 from packages.code_intel.retrieval.hybrid_engine import HybridRetrievalEngine
 from packages.code_intel.retrieval.semantic_search import SemanticBudgetExceeded
 from packages.code_intel.rag.service import CodebaseRAGService
@@ -695,6 +697,8 @@ async def search_repository(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except SemanticBudgetExceeded as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except EmbeddingVersionMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -753,14 +757,16 @@ async def chat_with_repository(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except SemanticBudgetExceeded as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except EmbeddingVersionMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return ChatResponse(
         session_id=chat_data["session_id"],
         version_id=chat_data["version_id"],
         message_id=chat_data["message_id"],
         response=chat_data["response"],
+        generated_by=chat_data["generated_by"],
+        fallback_reason=chat_data["fallback_reason"],
         citations=[
             CitationSchema(
                 file_path=c["file_path"],
@@ -940,6 +946,8 @@ async def reindex_repository(
         count = await reindex_repository_version(latest_ver.id, db, provider=provider)
     except EmbeddingProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except RepositoryBudgetExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return ReindexResponse(
         repository_id=repo.id,

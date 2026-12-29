@@ -169,7 +169,7 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
         assert old_path["path"][0]["edge_id"] in {edge["id"] for edge in source_response.json()["edges"]}
 
         async def invalid_model_answer(*args, **kwargs):
-            return "Invented dependency [E999]."
+            return "Invented dependency [E1] [E2] [E999]."
 
         monkeypatch.setattr(CodebaseRAGService, "_generate_llm_response", invalid_model_answer)
         explanation_request = {"message": "Why does this endpoint depend on the change?",
@@ -190,7 +190,7 @@ async def test_compare_real_commits_and_trace_historical_and_current_consumers(t
             assert "<![CDATA[" in prompt
             assert question == explanation_request["message"]
             assert not chunks
-            return "On the base snapshot, the endpoint calls the changed function. [E1] [E2]"
+            return '{"evidence_ids":[1]}'
 
         monkeypatch.setattr(CodebaseRAGService, "_generate_llm_response", grounded_model_answer)
         grounded = (await client.post(explain_url, json=explanation_request)).json()

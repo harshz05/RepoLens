@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError, TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from apps.api.app.main import app
-from packages.code_intel.embeddings.provider import DeterministicLocalEmbeddingProvider
+from packages.code_intel.embeddings.provider import DeterministicLocalEmbeddingProvider, EmbeddingProviderError
 from packages.code_intel.models import EmbeddingVersionMismatchError
 from packages.code_intel.retrieval.semantic_search import SemanticSearcher
 from packages.db.jobs import LeaseLost, claim_job, enqueue_job, queue_clock
@@ -134,6 +134,33 @@ async def test_postgres_fresh_initialization_and_native_vectors(postgres):
         await db.rollback()
         with pytest.raises(EmbeddingVersionMismatchError):
             await SemanticSearcher.search(db, "snapshot", "run", provider=DeterministicLocalEmbeddingProvider(dimension=4))
+
+
+async def test_postgres_reindex_replaces_native_vectors_as_one_collection(postgres):
+    engine, sessions = postgres
+    await initialize_database(engine)
+    await seed_evidence(sessions, typed=False)
+
+    class InvalidResponse(DeterministicLocalEmbeddingProvider):
+        def embed_documents(self, items):
+            return [[0.1]]
+
+    async with sessions() as writer:
+        with pytest.raises(EmbeddingProviderError):
+            await ingestion_worker.reindex_repository_version("snapshot", writer, InvalidResponse(dimension=4))
+        await writer.rollback()
+    async with sessions() as reader:
+        assert (await reader.get(RepositoryVersion, "snapshot")).embedding_provider is None
+        assert (await reader.get(CodeChunk, "chunk")).embedding == pytest.approx([0.25, -0.5, 0.75])
+
+    provider = DeterministicLocalEmbeddingProvider(dimension=4)
+    async with sessions() as writer:
+        assert await ingestion_worker.reindex_repository_version("snapshot", writer, provider) == 1
+    async with sessions() as reader:
+        assert (await reader.get(RepositoryVersion, "snapshot")).embedding_dimension == 4
+        chunk = await reader.get(CodeChunk, "chunk")
+        assert chunk.embedding_provider == "deterministic" and len(chunk.embedding) == 4
+        assert len(await SemanticSearcher.search(reader, "snapshot", "run", provider=provider)) == 1
 
 
 async def make_legacy(engine, sessions):
