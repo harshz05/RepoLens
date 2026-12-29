@@ -892,6 +892,8 @@ Batch 2 keeps atomic snapshot publication and exact in-scope semantic ranking. I
 
 Batch 3 makes ingestion and audits durable across process restarts. Start the [worker](DEVELOPMENT.md#3-running-backend-services) separately from the API. PostgreSQL and file-backed SQLite share the same claim, publication, and reconnect contract. [Recovery design and test record](M6_READINESS.md#batch-3-durable-jobs-and-recovery) · [ADR-038](ARCHITECTURE_DECISIONS.md#adr-038-use-database-leases-for-durable-jobs-and-progress)
 
+Batch 4 uses scoped, projected queries for lexical retrieval. Exact matching joins evidence and limits it in SQL. Keyword matching streams only text and IDs, then fetches the display data for the winners. Repository summaries aggregate language counts and lines in SQL. [Measurements and limits](M6_READINESS.md#batch-4-postgresql-query-scalability)
+
 ---
 
 ## 20. Engineering Tradeoffs & Architectural Rationale

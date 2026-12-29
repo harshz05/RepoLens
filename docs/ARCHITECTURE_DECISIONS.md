@@ -54,6 +54,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-036: Version PostgreSQL Storage and Record Embedding Provenance](#adr-036-version-postgresql-storage-and-record-embedding-provenance)
 - [ADR-037: Bound Ingestion and Make Read Budgets Visible](#adr-037-bound-ingestion-and-make-read-budgets-visible)
 - [ADR-038: Use Database Leases for Durable Jobs and Progress](#adr-038-use-database-leases-for-durable-jobs-and-progress)
+- [ADR-039: Project and Bound Lexical Retrieval](#adr-039-project-and-bound-lexical-retrieval)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -674,6 +675,18 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Implementation** — [Queue and lease operations](../packages/db/jobs.py) · [Schema upgrade](../packages/db/job_migration.py) · [Worker process](../services/worker/runner.py) · [Ingestion](../services/worker/ingestion_worker.py) · [Audit](../services/worker/audit_worker.py) · [SSE and admission](../apps/api/app/api/v1/repositories.py)
 - **Consequences and when to revisit** — A stopped worker can be replaced without exposing a partial index. Admission serializes briefly and each open stream polls one database row per second. Revisit wakeups and stream fan-out when polling load is measured as a bottleneck. Add separate retention, cancellation, or tenant quotas when deployment requirements call for them.
 - **Interview explanation** — “A lease gives a worker temporary ownership. When a worker disappears, another worker can take over. We check the new attempt token in the same transaction that publishes results, so the previous owner cannot overwrite them if it wakes up later.”
+
+---
+
+### ADR-039: Project and Bound Lexical Retrieval
+
+- **Status** — Implemented in M6 Batch 4.
+- **Context** — At 5,000 files, exact search made 2,005 SQL calls and keyword search loaded full vector-bearing rows even though it scored text. PostgreSQL measured median wall times of about 1.2 seconds for both paths.
+- **Decision** — Join and limit exact results in SQL. Give strict name and qualified-name matches precedence over substring matches. Preserve a separately bounded file fallback. For keywords, stream only the columns used to score, retain top-k in a heap, and then fetch winner evidence. Use stable tie-breaks within a snapshot.
+- **Alternatives and trade-offs** — A B-tree can support equality but cannot remove a query per symbol or make a leading-wildcard match selective. Trigram indexes and native text ranking would require a separate assessment of storage cost and which matches and scores change. Native pgvector ordering was measured as a probe. Replacing production semantic ranking also requires reproducing its candidate admission, embedding compatibility, and scoring behavior.
+- **Consequences** — Keyword scoring can still scan every candidate. Exact and keyword candidates tied under the previous unspecified order may appear in a different order, which can also affect RRF. The lexical projections and exact joins work on both engines. No approximate index or migration is required.
+- **Implementation and reconsideration** — Revisit when scoped lexical scans or semantic transport dominate under representative production traffic. [Exact matching](../packages/code_intel/retrieval/exact_matcher.py) · [Keyword matching](../packages/code_intel/retrieval/keyword_search.py) · [PostgreSQL measurements](M6_READINESS.md#batch-4-postgresql-query-scalability)
+- **Interview explanation** — “The SQL plan showed fast individual lookups, but the application made thousands of them. I moved the join to the database and measured the entire request. For keyword matching I changed what was transferred, while keeping the text score.”
 
 ---
 

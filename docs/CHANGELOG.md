@@ -2,6 +2,12 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M6 Batch 4 — PostgreSQL query efficiency
+
+- Capture PostgreSQL plans, buffer counts, and serial and concurrent timings with reproducible fixtures.
+- Replace per-symbol chunk reads with scoped exact queries and stream keyword candidates without embeddings.
+- Compute repository summary totals in SQL without transferring all file rows.
+
 ## M6 Batch 3 — Durable jobs and recovery
 
 - Persist ingestion and audit work before returning from the API and run it in a separate worker.

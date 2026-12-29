@@ -4,6 +4,12 @@ on:
   push:
     branches: [main, 'm6/**']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      capture_query_plans:
+        description: Run and upload the PostgreSQL query benchmark
+        type: boolean
+        default: false
 
 jobs:
   backend-tests:
@@ -55,13 +61,13 @@ jobs:
           REPOLENS_PG_TEST_URL: postgresql+asyncpg://repolens_test:integration-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/repolens_test
         run: python -m pytest -q -s tests/test_postgres_storage.py
       - name: Capture PostgreSQL query plans
-        if: github.ref == 'refs/heads/m6/postgres-storage'
+        if: github.event_name == 'workflow_dispatch' && inputs.capture_query_plans
         env:
           DATABASE_URL: 'sqlite+aiosqlite:///:memory:'
           REPOLENS_PG_TEST_URL: postgresql+asyncpg://repolens_test:integration-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/repolens_test
         run: python -m benchmarks.postgres_queries --output postgres-query-plans.json
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/m6/postgres-storage'
+        if: github.event_name == 'workflow_dispatch' && inputs.capture_query_plans
         with:
           name: postgres-query-plans
           path: postgres-query-plans.json

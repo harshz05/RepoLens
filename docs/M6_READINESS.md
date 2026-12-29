@@ -148,6 +148,68 @@ On `d72d3d8`, hosted CI ran SQLite with 127 passed and ten skipped in 14.85 seco
 
 Batch 3 meets the recovery exit criteria for this environment. The tests recovered queued work after API restart, rolled back evidence from a killed worker, rejected stale ownership, and observed the same run across API instances. The hosted PostgreSQL suite separately verified its locking, retries, migration, and publication semantics.
 
+## Batch 4 PostgreSQL query scalability
+
+The starting point is `afffe37`. Batch 2 already removed the repository detail symbol N+1 and bounded the graph and semantic candidate sets. Those measurements were on SQLite. Batch 3 added independent worker connections and frequent short queue and progress transactions.
+
+- **Repository and graph reads** — Detail uses a snapshot-scoped symbol query and still returns every indexed file and symbol. Repository listings issue aggregate reads per repository. Graph reads scope the snapshot and bound result rows, but ordering and filtering can still process additional rows in PostgreSQL. [Repository routes](../apps/api/app/api/v1/repositories.py)
+- **Retrieval** — Exact search loads scoped file IDs, queries matching symbols, then fetches chunks once per matching symbol. Full chunk selection includes the vector and can implicitly load its symbol. Keyword ranking also materializes full chunks. Semantic search projects vectors in batches and fetches winner metadata separately. RRF fuses three ordered result lists and dependency expansion handles the winning symbols. [Retrieval code](../packages/code_intel/retrieval/)
+- **Indexes and worker traffic** — Files are indexed by snapshot, symbols and chunks by file, and dependencies by caller and callee. The existing impact cache uses a unique version-pair and algorithm key. PostgreSQL session creation currently uses SQLAlchemy pool defaults. Worker claim, heartbeat, and final publication use separate transactions. [Indexes](../packages/db/models.py) · [Impact](../apps/api/app/api/v1/impact.py) · [Sessions](../packages/db/session.py) · [Worker](../services/worker/runner.py)
+
+The PostgreSQL harness seeds two snapshots of 500 and 5,000 files each in successive runs, with one symbol and one 768-dimensional vector per file. It counts actual application SELECTs and saves their PostgreSQL `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` plans. The same fixture drives serial and five-reader samples. The native vector probe is a separate measurement. It does not represent an application change or real-world retrieval quality.
+
+```bash
+# Use a fresh disposable PostgreSQL 16 database named repolens_test.
+python -m benchmarks.postgres_queries --sizes 500 5000 --repeats 20 --readers 5 --output postgres-query-plans.json
+```
+
+Set `REPOLENS_PG_TEST_URL` to that database's `postgresql+asyncpg` URL. The two comparison runs executed the harness after PostgreSQL integration tests and uploaded the complete plans. To reproduce in Actions, manually run CI with `capture_query_plans` enabled. The baseline used PostgreSQL 16.14, pgvector 0.8.2, 4 MB `work_mem`, and a four-CPU runner. The five-reader benchmark uses a five-slot pool with overflow disabled. The application pool stays at SQLAlchemy defaults. [Baseline workflow and artifact](https://github.com/harshz05/RepoLens/actions/runs/52476805160)
+
+At 5,000 files, the baseline exact request executed 2,005 SELECTs. Its single symbol scan returned 1,000 rows and discarded 9,000. Individual indexed chunk and symbol lookups were fast and repeated for every match. Keyword search transferred full chunk rows for 5,000 matches and then loaded symbols implicitly. Its leading-wildcard scan executed in 7.43 ms in the isolated plan while the request median was 1,198.47 ms. The list read transferred 5,000 file rows for each snapshot just to count files and lines. PostgreSQL already used `idx_files_repo_ver` to scope those reads.
+
+The native cosine probe used a scoped hash join, a sequential chunk scan, and top-k sorting. At 5,000 files it returned ten rows with an 18.27 ms plan execution time and 15,556 shared-buffer hits. Production semantic search streamed 5,000 eligible vectors to Python and took about 915 ms at the median. The probe did not apply the application's provenance checks, zero-vector behavior, score clamping, or admission contract. The batch keeps the exact ranker and adds no index or approximate recall claim.
+
+### Measured comparison
+
+Baseline `75f7592` and optimized `d631f5a` ran the same harness on separate four-CPU Ubuntu GitHub Actions runners with the same database versions and settings. Latencies are application wall times. API calls use in-process ASGI and exclude network transport. Retrieval timings include local embedding and dependency context where requested. Each measured path used 20 serial and 20 five-reader requests at each size. Treat small differences on unchanged paths as host or run variability. [Optimized workflow and artifact](https://github.com/harshz05/RepoLens/actions/runs/52478131281)
+
+| Path | 500 files serial p50/p95 ms | 5,000 files serial p50/p95 ms | 5,000 files five-reader p95 ms | 5,000 files SELECTs |
+| --- | ---: | ---: | ---: | ---: |
+| Repository list | 22/27 → 7/8 | 303/378 → 20/25 | 1,573 → 46 | 11 → 11 |
+| Repository detail | 26/94 → 26/67 | 357/465 → 293/349 | 2,068 → 1,511 | 7 → 7 |
+| Graph | 28/32 → 29/32 | 73/175 → 67/114 | 373 → 308 | 5 → 5 |
+| Symbol dependencies | 4/5 → 4/6 | 5/6 → 4/4 | 119 → 16 | 5 → 5 |
+| Impact snapshot list | 2/2 → 2/2 | 3/3 → 2/2 | 9 → 7 | 2 → 2 |
+| Exact plus context | 106/119 → 5/6 | 1,199/1,259 → 15/17 | 5,120 → 39 | 2,005 → 4 |
+| Keyword signal | 84/149 → 7/13 | 1,198/1,270 → 41/42 | 6,394 → 117 | 13 → 2 |
+| Semantic plus context | 77/86 → 74/80 | 915/953 → 832/892 | 4,397 → 3,748 | 7 → 7 |
+| Hybrid plus context | 199/274 → 85/92 | 2,170/2,298 → 920/968 | 9,995 → 4,111 | 2,014 → 10 |
+| Native cosine probe | 2/3 → 2/3 | 19/20 → 17/17 | 37 → 34 | 1 → 1 |
+
+Exact now uses a hash join, file primary-key lookups, and a top-k sort. Its plan processed 1,000 scoped matches and emitted ten rows in 13.05 ms at the large size. PostgreSQL can now do those internal lookups within one statement. Keyword now uses a hash join for the text projection and existing chunk and file indexes to hydrate ten winners. Its first plan took 14.47 ms, slower than the 7.43 ms baseline scan. The request improved because it no longer transferred vectors or eagerly loaded symbols for 5,000 candidates. Listing now aggregates the 5,000 indexed file rows server-side and sends one language group per snapshot in this fixture. List query count still grows with repository count.
+
+Measured relation storage was identical across variants at 6,340,608 and 55,828,480 bytes for the two sizes. The native vector plan used a 26 kB top-N sort, and the 5,000-file baseline detail sort used 801 kB. These are PostgreSQL plan-node measurements. Client RSS and total server memory were not measured.
+
+### Correctness and concurrency
+
+- Exact and hybrid returned ten correct `handle` identifiers at both sizes in both runs. Equal-score exact and keyword candidates now have stable tie-breaks within a snapshot. Their IDs and the resulting hybrid order can differ from the previously unspecified order. All fixture keyword candidates contained the measured phrase. Semantic top-ten IDs and ordering matched at both sizes. These synthetic checks do not measure relevance for natural-language queries.
+- Backend regressions exercise exact identifiers, file fallback, lexical query count and projection, semantic scoring, RRF, caller context, source citations, and model and dimension compatibility.
+- In PostgreSQL, five API searches during two uncommitted worker publications all read the previous completed snapshot. A separate single-slot test occupied the only connection, verified a checkout timeout after the configured wait, and confirmed a new checkout succeeded after release. The five-reader latency runs use a fixed pool and do not establish production connection capacity.
+
+**Remaining scope** — Semantic vector transfer dominates the optimized hybrid path at large scope. Five-reader hybrid p95 is still above one second. The fixture has at most 5,000 eligible chunks per query, so it does not establish the earlier 100,000-chunk roadmap target. Keyword can still scan a whole snapshot and its pre-existing kind-filter behavior was kept. No approximate index, cache-hit or cold-impact traversal benchmark, or production pool change was made in this batch.
+
+### Validation results
+
+| Environment and command | Result |
+| --- | --- |
+| Windows, SQLite in memory. `python -B -m pytest -p no:cacheprovider -p asyncio -q` | 127 passed, 11 PostgreSQL-only cases skipped in 47.27 seconds |
+| Hosted SQLite. `python -m pytest -q` | 127 passed, 11 skipped in 14.35 seconds |
+| Disposable PostgreSQL 16.14 with pgvector 0.8.2. `python -m pytest -q -s tests/test_postgres_storage.py` | 11 passed in 3.82 seconds |
+| Windows in `apps/web`. `npm.cmd run build` and `node_modules\.bin\tsc.cmd --noEmit --incremental false` | Both passed |
+| Windows in `apps/web` with `PLAYWRIGHT_CHANNEL=chrome`. `npm.cmd run test:e2e -- --workers=2` | 11 passed in 25.0 seconds. Hosted Chromium also passed all 11. |
+
+Batch 4 meets the requested exit criteria for the measured workloads. The larger-scale hybrid p95 target from the original roadmap remains open.
+
 ### Interview notes for the audit
 
 - **Atomic publication and recovery solve different problems.** A transaction protects readers from a partial index. Persisted inputs and recoverable claims address a worker disappearing after the request has completed. Demonstrate each by killing the process at different points while an older, readable snapshot exists.
