@@ -284,15 +284,27 @@ export const AuthDashboard = () => {
             assert "citations" in chat_result
             assert len(chat_result["citations"]) >= 1
 
-            # Check that citation is saved in DB
-            cit_data = chat_result["citations"][0]
-            assert "services/auth_service.py" in cit_data["file_path"] or "api/auth_routes.py" in cit_data["file_path"]
+            # Authentication evidence must be present even when related model evidence ranks first.
+            citations = chat_result["citations"]
+            assert {item["file_path"] for item in citations} & {"services/auth_service.py", "api/auth_routes.py"}
+            assert chat_result["version_id"] == ver.id
+            indexed_files = {file.path: file for file in (await session.scalars(
+                select(File).where(File.repository_version_id == ver.id)
+            )).all()}
+            for item in citations:
+                assert 1 <= item["start_line"] <= item["end_line"] <= indexed_files[item["file_path"]].line_count
 
             # Verify persisted chat session in DB
             sess_stmt = select(ChatSession).where(ChatSession.repository_id == repo.id)
             sess_res = await session.execute(sess_stmt)
             saved_sess = sess_res.scalar_one()
             assert len(saved_sess.messages) == 2  # user + assistant
+            assistant = next(message for message in saved_sess.messages if message.role == "assistant")
+            persisted = (await session.scalars(select(Citation).where(Citation.message_id == assistant.id))).all()
+            assert sorted((item.file_path, item.start_line, item.end_line) for item in persisted) == sorted(
+                (item["file_path"], item["start_line"], item["end_line"]) for item in citations
+            )
+            assert all(item.file_id == indexed_files[item.file_path].id for item in persisted)
 
     finally:
         if temp_repo.exists():

@@ -208,6 +208,8 @@ Measured relation storage was identical across variants at 6,340,608 and 55,828,
 | Windows in `apps/web`. `npm.cmd run build` and `node_modules\.bin\tsc.cmd --noEmit --incremental false` | Both passed |
 | Windows in `apps/web` with `PLAYWRIGHT_CHANNEL=chrome`. `npm.cmd run test:e2e -- --workers=2` | 11 passed in 25.0 seconds. Hosted Chromium also passed all 11. |
 
+The first documentation-commit rerun exposed a citation fixture that required authentication evidence to appear first for a broad question. The updated regression still requires authentication evidence and also checks every citation against the indexed snapshot, file, valid source range, and persisted assistant message. [CI failure record](https://github.com/harshz05/RepoLens/actions/runs/52478805514)
+
 Batch 4 meets the requested exit criteria for the measured workloads. The larger-scale hybrid p95 target from the original roadmap remains open.
 
 ### Interview notes for the audit
