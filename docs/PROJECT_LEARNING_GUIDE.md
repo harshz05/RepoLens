@@ -89,6 +89,13 @@ Follow the source links while studying each flow. The architecture document incl
 - **What to study first** — Follow schema startup, atomic publication, and semantic ranking. These flows show where the existing SQLite evidence ends and where PostgreSQL and fault-injection tests are needed. [Database session](../packages/db/session.py) · [Ingestion worker](../services/worker/ingestion_worker.py) · [Semantic search](../packages/code_intel/retrieval/semantic_search.py)
 - **Interview question** — Why validate the database before choosing a queue or adding an index? Queue claims and publication depend on transactional behavior. An index only helps when the stored type and query shape actually let the engine use it. The [M6 audit and roadmap](M6_READINESS.md) separates verified behavior from future validation targets.
 
+### AI reliability and retrieval evaluation
+
+- **Embeddings and dimensions** — An embedding is a list of numbers representing an input. Cosine similarity compares directions, and it only has meaning when query and document vectors came from the same provider, model and dimensionality. Reindex replaces the collection together to keep those identities consistent.
+- **Quality metrics** — Recall@3 measures how many labeled relevant items occurred in the first three results. Precision@3 measures how many of the three positions contained relevant items. Reciprocal rank is one divided by the rank of the first relevant item. Mean reciprocal rank averages that number across queries. [Evaluation fixture](../benchmarks/retrieval_eval.py)
+- **Provider failure** — A timeout and a rejected API key need different handling. Retry the temporary failure within a budget. Configuration and authentication failures need correction. A local evidence summary carries its own provenance.
+- **Grounded generation** — The server verifies snapshot and line coordinates, sends numbered choices, and renders only accepted evidence. Repository text remains untrusted even when it sits inside a verified file. [ADR-040](ARCHITECTURE_DECISIONS.md#adr-040-render-answers-from-validated-evidence-selections)
+
 ### PostgreSQL storage and migration
 
 - **Flow** — Provision pgvector, then run schema initialization. PostgreSQL serializes initializers with a transaction-scoped advisory lock. Revision 1 converts recognized legacy vectors in place, verifies their dimensions, and records the revision in the same transaction. SQLite continues storing JSON text. [Migration](../packages/db/postgres_migration.py) · [Database session](../packages/db/session.py)

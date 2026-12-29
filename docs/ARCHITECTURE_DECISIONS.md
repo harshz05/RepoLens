@@ -55,6 +55,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-037: Bound Ingestion and Make Read Budgets Visible](#adr-037-bound-ingestion-and-make-read-budgets-visible)
 - [ADR-038: Use Database Leases for Durable Jobs and Progress](#adr-038-use-database-leases-for-durable-jobs-and-progress)
 - [ADR-039: Project and Bound Lexical Retrieval](#adr-039-project-and-bound-lexical-retrieval)
+- [ADR-040: Render Answers from Validated Evidence Selections](#adr-040-render-answers-from-validated-evidence-selections)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -687,6 +688,18 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Consequences** — Keyword scoring can still scan every candidate. Exact and keyword candidates tied under the previous unspecified order may appear in a different order, which can also affect RRF. The lexical projections and exact joins work on both engines. No approximate index or migration is required.
 - **Implementation and reconsideration** — Revisit when scoped lexical scans or semantic transport dominate under representative production traffic. [Exact matching](../packages/code_intel/retrieval/exact_matcher.py) · [Keyword matching](../packages/code_intel/retrieval/keyword_search.py) · [PostgreSQL measurements](M6_READINESS.md#batch-4-postgresql-query-scalability)
 - **Interview explanation** — “The SQL plan showed fast individual lookups, but the application made thousands of them. I moved the join to the database and measured the entire request. For keyword matching I changed what was transferred, while keeping the text score.”
+
+---
+
+### ADR-040: Render Answers from Validated Evidence Selections
+
+- **Status** — Implemented in M6 Batch 5.
+- **Context** — A valid citation establishes an indexed location, but arbitrary text attached to it can still invent claims. Provider errors and malformed replies also obscured how an answer was produced.
+- **Decision** — Let Gemini select a short list of IDs from a closed, validated evidence set. Render repository locations and recorded impact facts on the server. Reject unknown IDs, extra response fields, and invalid output. Return a labeled local evidence summary when selection fails.
+- **Alternatives and limits** — Retaining free-form prose with citation checks gives more fluent explanations but cannot establish claim support. A second model judging the first adds cost and an additional probabilistic checker. Extractive output is less expressive, and a model can still choose less relevant valid evidence.
+- **Operational consequence** — No schema migration is needed for the additive chat provenance fields. The provider key travels in a header. Timeouts, retries and application fallback are bounded independently of citation validation.
+- **Paths** — [Generation](../packages/code_intel/gemini.py) · [Prompt boundaries](../packages/code_intel/rag/prompt_builder.py) · [Ordinary chat](../packages/code_intel/rag/service.py) · [Change impact](../packages/code_intel/impact/explanation.py)
+- **Interview explanation** — “A link proves where an excerpt came from. I let the model choose evidence and had the server render it, so a valid ID cannot turn an invented statement into a verified fact.”
 
 ---
 

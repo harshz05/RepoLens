@@ -678,7 +678,7 @@ Reverse breadth-first traversal follows recorded callers separately in the base 
 
 The Change Impact workspace filters report data and renders selected paths through the existing dependency graph with the version and the path's node and edge IDs. Matched changed ranges, affected definitions, and call sites open the indexed source window at the evidence's physical line number. Ranges from excluded or unmatched files are labeled as Git-only.
 
-Impact chat reads the same saved report. It selects recorded paths and edits, validates source ranges within completed snapshots, and issues short evidence IDs. Gemini receives only those excerpts and the report facts in marked untrusted blocks. The server checks returned IDs and citation coverage. A deterministic summary is available without Gemini. Citation checks establish what evidence can be opened and do not independently prove each sentence. See [ADR-035](ARCHITECTURE_DECISIONS.md#adr-035-ground-impact-chat-in-saved-report-evidence).
+Impact chat reads the same saved report. It selects recorded paths and edits, validates source ranges within completed snapshots, and issues short evidence IDs. Gemini receives those excerpts and the report facts in marked untrusted blocks. The server checks the chosen fact positions and their citation coverage, then renders the saved facts. A deterministic summary is available without Gemini. See [ADR-040](ARCHITECTURE_DECISIONS.md#adr-040-render-answers-from-validated-evidence-selections).
 
 ```mermaid
 flowchart LR
@@ -893,6 +893,8 @@ Batch 2 keeps atomic snapshot publication and exact in-scope semantic ranking. I
 Batch 3 makes ingestion and audits durable across process restarts. Start the [worker](DEVELOPMENT.md#3-running-backend-services) separately from the API. PostgreSQL and file-backed SQLite share the same claim, publication, and reconnect contract. [Recovery design and test record](M6_READINESS.md#batch-3-durable-jobs-and-recovery) · [ADR-038](ARCHITECTURE_DECISIONS.md#adr-038-use-database-leases-for-durable-jobs-and-progress)
 
 Batch 4 uses scoped, projected queries for lexical retrieval. Exact matching joins evidence and limits it in SQL. Keyword matching streams only text and IDs, then fetches the display data for the winners. Repository summaries aggregate language counts and lines in SQL. [Measurements and limits](M6_READINESS.md#batch-4-postgresql-query-scalability)
+
+Batch 5 separates hosted evidence selection from answer rendering. Ordinary chat sends validated indexed chunks and impact chat sends validated report facts. The server renders only the selected evidence and provides a labeled local summary on provider failure. Vector writes retain their provider, model and dimension contract. [AI validation](M6_READINESS.md#batch-5-ai-reliability-and-grounding) · [ADR-040](ARCHITECTURE_DECISIONS.md#adr-040-render-answers-from-validated-evidence-selections)
 
 ---
 

@@ -2,6 +2,12 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M6 Batch 5 — AI reliability and grounding
+
+- Validate provider responses and cap retryable failures while preserving embedding provenance.
+- Render chat and impact answers from vetted evidence selections and label local summaries.
+- Add a fixed retrieval evaluation with an explicit credential-gated Gemini mode.
+
 ## M6 Batch 4 — PostgreSQL query efficiency
 
 - Capture PostgreSQL plans, buffer counts, and serial and concurrent timings with reproducible fixtures.

@@ -212,6 +212,48 @@ The first documentation-commit rerun exposed a citation fixture that required au
 
 Batch 4 meets the requested exit criteria for the measured workloads. The larger-scale hybrid p95 target from the original roadmap remains open.
 
+## Batch 5 AI reliability and grounding
+
+### Audit and decisions
+
+- Batch 1 already separated deterministic embeddings from Gemini, recorded the provider, model and dimension on snapshots and chunks, rejected legacy unknown provenance for semantic ranking, and validated a complete replacement before writing it. The current [embedding adapter](../packages/code_intel/embeddings/provider.py) also canonicalizes Gemini model names and refuses a local embedding model override. Previously indexed Gemini rows with a bare model name may need reindexing to match the canonical name.
+- Request timeouts, transport failures, quota or rate limits, and transient server errors have bounded retries. Authentication and other permanent HTTP failures exit immediately. Embedding requests use up to four attempts per batch with a ten-second client timeout and waits of one, two and four seconds. Durable worker limits apply separately. A failed batch leaves the snapshot unpublished. Reindex caps candidate work, uses a PostgreSQL snapshot-row lock, and validates the full replacement before updating vectors and provenance together. SQLite serializes writes. [Worker](../services/worker/ingestion_worker.py)
+- Ordinary chat previously returned Gemini prose even when citations were discarded. Impact chat required evidence references but could still return unsupported prose. Now Gemini selects from server-validated snippets or stored impact facts. The server renders the response and rejects invalid selection output. Chat exposes `generated_by` and `fallback_reason`. The optional audit advice pathway retains its advisory label, uses role separation, and preserves rule-based remediation when Gemini fails. [Chat](../packages/code_intel/rag/service.py) · [Impact](../packages/code_intel/impact/explanation.py) · [Audit advice](../packages/code_intel/audit/ai_advisor.py)
+- Generation requests use the key header, at most two attempts, and a 25-second enclosing deadline. Content, paths, identifiers, and graph metadata are fenced as untrusted data. Selection can still be steered toward irrelevant evidence. It cannot publish arbitrary model prose or create a new source citation. [Transport](../packages/code_intel/gemini.py) · [Gemini REST reference](https://aistudio.google.com/api-reference)
+
+### Reproducible retrieval evaluation
+
+Run `python -B -m benchmarks.retrieval_eval`. It creates a disposable SQLite database, stores eight seeded source files and symbols with stable IDs, and evaluates three identifier queries and three natural-language queries. A recorded login-to-authentication edge is checked when relevant. Metrics are macro-averaged. Precision divides hits by three even if fewer results were returned. The offline run used deterministic 768-dimensional vectors.
+
+| Mode | Recall@3 | Precision@3 | MRR@3 | Expected dependency evidence |
+| --- | ---: | ---: | ---: | ---: |
+| Exact | 0.5000 | 0.1667 | 0.5000 | 1/2 |
+| Semantic | 1.0000 | 0.3889 | 1.0000 | 2/2 |
+| Hybrid | 1.0000 | 0.3889 | 1.0000 | 2/2 |
+
+The offline answer returned three valid persisted citations, two of which matched the labeled authentication files. The corpus is deliberately small and terminology overlaps the query set. These results do not establish general relevance or a Gemini-versus-local quality comparison.
+
+### Live validation
+
+Run `python -B -m benchmarks.retrieval_eval --live` with `GEMINI_API_KEY` securely exported. The same synthetic fixture exercises the configured embedding and generation models, persisted vector identity and dimensions, retrieval, and validated citations. The command fails if it cannot obtain a Gemini evidence selection. The application defaults to `models/gemini-embedding-2` and `gemini-3.5-flash-lite`, with model overrides through `EMBEDDING_MODEL_NAME` and `GEMINI_CHAT_MODEL`. Availability depends on the project's model access and quota. [Embedding configuration](https://aistudio.google.com/docs/embeddings) · [Generation model](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)
+
+No configured key was available during validation. No live success, quota response, performance, or model quality is claimed. Transport-level fault tests simulate these failures without consuming real quota.
+
+### Validation results and remaining limits
+
+| Check | Observed result |
+| --- | --- |
+| `python -B -m benchmarks.retrieval_eval` | Two offline executions returned the same metrics and citation counts. |
+| `python -B -m benchmarks.retrieval_eval --live` | Exited 2 at the missing-key check. No request was sent. |
+| `python -B -m pytest -p no:cacheprovider -p asyncio -q tests/test_gemini_reliability.py tests/test_embedding_provider.py` | 30 passed on Windows. |
+| `python -B -m pytest -p no:cacheprovider -p asyncio -q` with in-memory SQLite, empty `GEMINI_API_KEY`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` | 147 passed, 12 PostgreSQL-only tests skipped in 61.06 seconds. |
+| `python -m pytest -q -s tests/test_postgres_storage.py` on hosted PostgreSQL 16.14 and pgvector 0.8.2 | 12 passed in 4.22 seconds. Malformed reindex preserved legacy vectors and a valid replacement updated their stored identity and dimension. |
+| From `apps/web`, `npm.cmd run build`, `node_modules\.bin\tsc.cmd --noEmit --incremental false`, and `npm.cmd run test:e2e -- --workers=2` with `PLAYWRIGHT_CHANNEL=chrome` | Production build and TypeScript passed. Chrome passed 11 tests in 22.1 seconds, including both provenance labels. |
+
+The hosted SQLite job passed 147 tests with 12 skipped, and hosted Chromium passed 11. An initial local run exposed an ORM lazy load after a projected reindex read. The completed implementation reads plain projected rows and updates the complete collection in one transaction. [Implementation CI](https://github.com/harshz05/RepoLens/actions/runs/52485407789)
+
+There is no measured live quota behavior, model-access result, or live quality score. Evidence checks constrain published text and coordinates, while relevance still depends on retrieval and selection. Current application rendering favors inspectable locations and saved facts over free-form explanations. Reindex reserves a transaction and PostgreSQL snapshot lock during provider work. Embedding deadlines are per HTTP operation, and total job time depends on its batch count. The offline reliability and regression gates passed. The credential-gated live gate remains outstanding.
+
 ### Interview notes for the audit
 
 - **Atomic publication and recovery solve different problems.** A transaction protects readers from a partial index. Persisted inputs and recoverable claims address a worker disappearing after the request has completed. Demonstrate each by killing the process at different points while an older, readable snapshot exists.
