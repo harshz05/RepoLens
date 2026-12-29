@@ -54,6 +54,17 @@ jobs:
           DATABASE_URL: 'sqlite+aiosqlite:///:memory:'
           REPOLENS_PG_TEST_URL: postgresql+asyncpg://repolens_test:integration-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/repolens_test
         run: python -m pytest -q -s tests/test_postgres_storage.py
+      - name: Capture PostgreSQL query plans
+        if: github.ref == 'refs/heads/m6/postgres-storage'
+        env:
+          DATABASE_URL: 'sqlite+aiosqlite:///:memory:'
+          REPOLENS_PG_TEST_URL: postgresql+asyncpg://repolens_test:integration-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/repolens_test
+        run: python -m benchmarks.postgres_queries --output postgres-query-plans.json
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/m6/postgres-storage'
+        with:
+          name: postgres-query-plans
+          path: postgres-query-plans.json
 
   frontend-checks:
     runs-on: ubuntu-latest
