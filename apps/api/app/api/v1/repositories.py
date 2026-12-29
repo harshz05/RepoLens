@@ -225,31 +225,24 @@ async def list_repositories(db: AsyncSession = Depends(get_async_session)):
             emb_model = latest_ver.embedding_model
             emb_dim = latest_ver.embedding_dimension
 
-            # Files & LOC
-            file_stmt = select(File).where(File.repository_version_id == latest_ver.id)
-            file_res = await db.execute(file_stmt)
-            files = file_res.scalars().all()
+            scope = File.repository_version_id == latest_ver.id
+            groups = await db.execute(
+                select(File.language, func.count(), func.sum(File.line_count)).where(scope).group_by(File.language)
+            )
+            for language, count, lines in groups:
+                lang_breakdown[language] = count
+                total_files += count
+                total_loc += lines
 
-            total_files = len(files)
-            total_loc = sum(f.line_count for f in files)
-
-            for f in files:
-                lang_breakdown[f.language] = lang_breakdown.get(f.language, 0) + 1
-
-            # Symbol count, Dependency count, Chunk count
-            if files:
-                file_ids = [f.id for f in files]
-                sym_stmt = select(func.count(Symbol.id)).where(Symbol.file_id.in_(file_ids))
-                sym_res = await db.execute(sym_stmt)
-                total_symbols = sym_res.scalar() or 0
-
-                dep_stmt = select(func.count(Dependency.id)).where(Dependency.file_id.in_(file_ids))
-                dep_res = await db.execute(dep_stmt)
-                total_dependencies = dep_res.scalar() or 0
-
-                chunk_stmt = select(func.count(CodeChunk.id)).where(CodeChunk.file_id.in_(file_ids))
-                chunk_res = await db.execute(chunk_stmt)
-                total_chunks = chunk_res.scalar() or 0
+            if total_files:
+                file_ids = select(File.id).where(scope)
+                total_symbols = await db.scalar(select(func.count()).select_from(Symbol).where(Symbol.file_id.in_(file_ids)))
+                total_dependencies = await db.scalar(
+                    select(func.count()).select_from(Dependency).where(Dependency.file_id.in_(file_ids))
+                )
+                total_chunks = await db.scalar(
+                    select(func.count()).select_from(CodeChunk).where(CodeChunk.file_id.in_(file_ids))
+                )
 
         summaries.append(
             RepositorySummarySchema(

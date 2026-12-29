@@ -69,6 +69,8 @@ async def test_repository_views_use_completed_snapshots():
         assert pending_detail["files"] == []
         assert pending_detail["latest_analysis_run"]["status"] == "IN_PROGRESS"
         summaries = {item["id"]: item for item in (await client.get(base)).json()}
+        assert summaries[repo.id]["total_files"] == summaries[repo.id]["total_loc"] == 1
+        assert summaries[repo.id]["language_breakdown"] == {"python": 1}
         assert summaries[pending_repo.id]["latest_status"] == "IN_PROGRESS"
         assert summaries[pending_repo.id]["total_files"] == 0
         assert (await client.post(f"{base}/{pending_repo.id}/audit", json={"enable_ai_review": False})).status_code == 400

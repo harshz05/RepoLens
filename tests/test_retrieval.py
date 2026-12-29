@@ -2,11 +2,12 @@ import math
 import uuid
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.db.session import init_db, AsyncSessionLocal
 from apps.api.app.main import app
-from packages.db.models import Repository, RepositoryVersion, File, Symbol, CodeChunk
+from packages.db.models import Repository, RepositoryVersion, File, Symbol, CodeChunk, Dependency
 from packages.code_intel.embeddings.provider import DeterministicLocalEmbeddingProvider
 from packages.code_intel.retrieval.exact_matcher import ExactMatcher
 from packages.code_intel.retrieval import semantic_search
@@ -129,17 +130,34 @@ async def test_multi_signal_retrieval_and_hybrid_rrf(monkeypatch):
             embedding=provider.embed_document("services/billing_service.py | Func: process_payment", chunk_bill_content),
         )
         session.add(chunk_bill)
+        session.add(Dependency(file_id=file_bill.id, caller_symbol_id=sym_bill.id,
+                               callee_symbol_id=sym_auth.id, dependency_type="call", line_number=12))
         await session.commit()
 
         # Test Signal 1: Exact Matcher
-        exact_res = await ExactMatcher.match(
-            session=session,
-            repository_version_id=ver.id,
-            query="AuthService",
-        )
+        statements = []
+
+        def record(_, __, statement, *args):
+            statements.append(statement)
+
+        engine = session.bind.sync_engine
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            exact_res = await ExactMatcher.match(session, ver.id, "AuthService")
+            exact_statements = statements[:]
+            statements.clear()
+            kw_res = await KeywordSearcher.search(session, ver.id, "verify_jwt_token")
+            keyword_statements = statements[:]
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert len(exact_statements) == len(keyword_statements) == 2
+        assert all("code_chunks.embedding," not in sql for sql in exact_statements + keyword_statements)
         assert len(exact_res) == 1
         assert exact_res[0].symbol_fqn == "services.auth_service.AuthService"
         assert exact_res[0].match_type == "exact"
+        file_result = await ExactMatcher.match(session, ver.id, "billing_service.py", language_filter="python")
+        assert [(hit.chunk_id, hit.symbol_kind) for hit in file_result] == [(chunk_bill.id, "file_match")]
+        assert await ExactMatcher.match(session, ver.id, "AuthService", file_filter=file_bill.path) == []
 
         # Test Signal 2: Semantic Searcher
         monkeypatch.setattr(semantic_search, "SEMANTIC_BATCH", 1)
@@ -165,11 +183,6 @@ async def test_multi_signal_retrieval_and_hybrid_rrf(monkeypatch):
         assert [hit.chunk_id for hit in top_only] == [expected[0][1]]
 
         # Test Signal 3: Keyword Searcher
-        kw_res = await KeywordSearcher.search(
-            session=session,
-            repository_version_id=ver.id,
-            query="verify_jwt_token",
-        )
         assert len(kw_res) >= 1
         assert kw_res[0].symbol_fqn == "services.auth_service.AuthService"
 
@@ -185,6 +198,7 @@ async def test_multi_signal_retrieval_and_hybrid_rrf(monkeypatch):
         top_hit = hybrid_res.chunks[0]
         assert top_hit.symbol_fqn == "services.auth_service.AuthService"
         assert top_hit.score > 0.0
+        assert top_hit.graph_context.callers == ["services.billing_service.process_payment (function)"]
 
         # Test Filtering by language
         filtered_res = await HybridRetrievalEngine.retrieve(

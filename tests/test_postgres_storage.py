@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, update
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from apps.api.app.main import app
@@ -260,6 +260,14 @@ async def test_postgres_concurrent_publication_isolates_and_rolls_back(postgres,
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 path = "/api/v1/repositories/repo/versions/good/source"
                 assert (await client.get(path, params={"file_path": "new.py"})).status_code == 404
+                responses = await asyncio.wait_for(asyncio.gather(*(
+                    client.post("/api/v1/repositories/repo/search", json={"query": "run", "mode": "exact"})
+                    for _ in range(5)
+                )), timeout=10)
+                for response in responses:
+                    assert response.status_code == 200, response.text
+                    assert response.json()["version_id"] == "snapshot"
+                    assert [item["file_path"] for item in response.json()["results"]] == ["main.py"]
         finally:
             proceed.set()
 
@@ -318,6 +326,22 @@ async def test_postgres_revision_two_upgrades_revision_one_jobs(postgres):
         assert (await latest_completed_snapshot(db, "repo")).id == "snapshot"
         assert (await db.get(FileContent, "file")).content
         assert await db.scalar(select(func.count()).select_from(BackgroundJob)) == 0
+
+
+async def test_postgres_bounded_pool_times_out_and_recovers(postgres):
+    engine, _ = postgres
+    bounded = create_async_engine(engine.url, pool_size=1, max_overflow=0, pool_timeout=0.2)
+    try:
+        async with bounded.connect() as held:
+            assert (await held.exec_driver_sql("SELECT 1")).scalar_one() == 1
+            with pytest.raises(PoolTimeout):
+                async with bounded.connect():
+                    pytest.fail("The single occupied pool slot must prevent a second checkout")
+        async with bounded.connect() as released:
+            assert (await released.exec_driver_sql("SELECT 1")).scalar_one() == 1
+        assert bounded.pool.checkedout() == 0
+    finally:
+        await bounded.dispose()
 
 
 async def test_postgres_atomic_claim_skip_locked_and_reject_stale_worker(postgres):

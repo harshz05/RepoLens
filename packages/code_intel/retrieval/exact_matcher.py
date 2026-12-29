@@ -1,15 +1,12 @@
-from typing import List, Optional
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_
 
-from packages.db.models import File, Symbol, CodeChunk
 from packages.code_intel.models import RankedChunk
+from packages.db.models import CodeChunk, File, Symbol
+
 
 class ExactMatcher:
-    """
-    Direct AST Symbol and File Path Exact Matcher.
-    Resolves queries targeting exact function names, class names, FQNs, or file paths.
-    """
+    """Resolve symbol identifiers and file paths within the requested snapshot."""
 
     @classmethod
     async def match(
@@ -18,110 +15,58 @@ class ExactMatcher:
         repository_version_id: str,
         query: str,
         limit: int = 10,
-        file_filter: Optional[str] = None,
-        language_filter: Optional[str] = None,
-        kind_filter: Optional[str] = None,
-    ) -> List[RankedChunk]:
-        cleaned_query = query.strip()
-        if not cleaned_query:
+        file_filter: str | None = None,
+        language_filter: str | None = None,
+        kind_filter: str | None = None,
+    ) -> list[RankedChunk]:
+        query = query.strip()
+        if not query or limit < 1:
             return []
 
-        # 1. Look for matching files
-        file_stmt = select(File).where(File.repository_version_id == repository_version_id)
+        scope = [File.repository_version_id == repository_version_id]
         if file_filter:
-            file_stmt = file_stmt.where(File.path == file_filter)
+            scope.append(File.path == file_filter)
         if language_filter:
-            file_stmt = file_stmt.where(File.language == language_filter)
+            scope.append(File.language == language_filter)
 
-        file_res = await session.execute(file_stmt)
-        files = file_res.scalars().all()
-        file_map = {f.id: f for f in files}
-        file_ids = list(file_map.keys())
-
-        if not file_ids:
-            return []
-
-        # 2. Look for exact matching symbols (name or FQN)
-        sym_stmt = (
-            select(Symbol)
-            .where(
-                Symbol.file_id.in_(file_ids),
-                or_(
-                    Symbol.name == cleaned_query,
-                    Symbol.name.ilike(f"%{cleaned_query}%"),
-                    Symbol.fully_qualified_name == cleaned_query,
-                    Symbol.fully_qualified_name.endswith(f".{cleaned_query}"),
-                )
-            )
+        evidence = (
+            CodeChunk.id.label("chunk_id"), File.id.label("file_id"), File.path.label("file_path"),
+            File.language, CodeChunk.start_line, CodeChunk.end_line, CodeChunk.content,
+            CodeChunk.embedding_model,
+        )
+        identifier = or_(Symbol.name == query, Symbol.fully_qualified_name == query)
+        score = case((identifier, 1.0), else_=0.85).label("score")
+        symbols = (
+            select(*evidence, Symbol.id.label("symbol_id"), Symbol.fully_qualified_name.label("symbol_fqn"),
+                   Symbol.kind.label("symbol_kind"), score)
+            .select_from(CodeChunk)
+            .join(Symbol, (Symbol.id == CodeChunk.symbol_id) & (Symbol.file_id == CodeChunk.file_id))
+            .join(File, File.id == Symbol.file_id)
+            .where(*scope, or_(identifier, Symbol.name.ilike(f"%{query}%"),
+                               Symbol.fully_qualified_name.endswith(f".{query}")))
         )
         if kind_filter:
-            sym_stmt = sym_stmt.where(Symbol.kind == kind_filter)
+            symbols = symbols.where(Symbol.kind == kind_filter)
+        symbols = symbols.order_by(score.desc(), File.path, CodeChunk.start_line, CodeChunk.id).limit(limit)
+        results = [RankedChunk(**row, match_type="exact") for row in (await session.execute(symbols)).mappings()]
+        if len(results) == limit:
+            return results
 
-        sym_res = await session.execute(sym_stmt)
-        matched_symbols = sym_res.scalars().all()
-
-        results: List[RankedChunk] = []
-        seen_chunk_ids = set()
-
-        for sym in matched_symbols:
-            # Find chunk for this symbol
-            chunk_stmt = (
-                select(CodeChunk)
-                .where(CodeChunk.symbol_id == sym.id)
-            )
-            chunk_res = await session.execute(chunk_stmt)
-            chunks = chunk_res.scalars().all()
-
-            file_obj = file_map.get(sym.file_id)
-            f_path = file_obj.path if file_obj else ""
-            lang = file_obj.language if file_obj else ""
-
-            for chunk in chunks:
-                if chunk.id not in seen_chunk_ids:
-                    seen_chunk_ids.add(chunk.id)
-                    score = 1.0 if sym.name == cleaned_query or sym.fully_qualified_name == cleaned_query else 0.85
-                    results.append(
-                        RankedChunk(
-                            chunk_id=chunk.id,
-                            file_id=chunk.file_id,
-                            file_path=f_path,
-                            language=lang,
-                            start_line=chunk.start_line,
-                            end_line=chunk.end_line,
-                            content=chunk.content,
-                            score=score,
-                            match_type="exact",
-                            symbol_id=sym.id,
-                            symbol_fqn=sym.fully_qualified_name,
-                            symbol_kind=sym.kind,
-                            embedding_model=chunk.embedding_model,
-                        )
-                    )
-
-        # 3. Check for exact file path match
-        path_matched_files = [f for f in files if f.path == cleaned_query or f.path.endswith(f"/{cleaned_query}")]
-        for p_file in path_matched_files:
-            chunk_stmt = select(CodeChunk).where(CodeChunk.file_id == p_file.id).order_by(CodeChunk.start_line).limit(3)
-            chunk_res = await session.execute(chunk_stmt)
-            for chunk in chunk_res.scalars().all():
-                if chunk.id not in seen_chunk_ids:
-                    seen_chunk_ids.add(chunk.id)
-                    results.append(
-                        RankedChunk(
-                            chunk_id=chunk.id,
-                            file_id=p_file.id,
-                            file_path=p_file.path,
-                            language=p_file.language,
-                            start_line=chunk.start_line,
-                            end_line=chunk.end_line,
-                            content=chunk.content,
-                            score=0.9,
-                            match_type="exact",
-                            symbol_id=chunk.symbol_id,
-                            symbol_fqn=chunk.symbol_fqn,
-                            symbol_kind="file_match",
-                            embedding_model=chunk.embedding_model,
-                        )
-                    )
-
-        return results[:limit]
+        # File-path matches retain the first three chunks per file, including non-symbol chunks.
+        paths = (
+            select(*evidence, CodeChunk.symbol_id, CodeChunk.symbol_fqn,
+                   func.row_number().over(partition_by=File.id, order_by=(CodeChunk.start_line, CodeChunk.id)).label("position"))
+            .select_from(CodeChunk)
+            .join(File, File.id == CodeChunk.file_id)
+            .where(*scope, or_(File.path == query, File.path.endswith(f"/{query}", autoescape=True)))
+            .subquery()
+        )
+        fallback = select(*(column for column in paths.c if column.key != "position")).where(paths.c.position <= 3)
+        if results:
+            fallback = fallback.where(paths.c.chunk_id.not_in([item.chunk_id for item in results]))
+        fallback = fallback.order_by(paths.c.file_path, paths.c.position).limit(limit - len(results))
+        results.extend(
+            RankedChunk(**row, match_type="exact", score=0.9, symbol_kind="file_match")
+            for row in (await session.execute(fallback)).mappings()
+        )
+        return results
