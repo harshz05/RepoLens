@@ -699,9 +699,6 @@ async def search_repository(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except EmbeddingVersionMismatchError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
     result_items = []
     for c in retrieval_res.chunks:
         g_ctx = None

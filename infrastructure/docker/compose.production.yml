@@ -1,0 +1,120 @@
+x-backend: &backend
+  image: repolens-backend:local
+  build:
+    context: ../..
+    dockerfile: infrastructure/docker/backend.Dockerfile
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+
+x-runtime: &runtime
+  REPOLENS_ENV: production
+  DATABASE_URL: "postgresql+asyncpg://repolens_app:${REPOLENS_APP_DB_PASSWORD:?set runtime database password}@db:5432/repolens"
+  GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+  GEMINI_CHAT_MODEL: "${GEMINI_CHAT_MODEL:-gemini-3.5-flash-lite}"
+  EMBEDDING_MODEL_NAME: "${EMBEDDING_MODEL_NAME:-models/gemini-embedding-2}"
+  EMBEDDING_DIMENSION: "${EMBEDDING_DIMENSION:-768}"
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.2-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: repolens
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set administrator database password}"
+      REPOLENS_APP_DB_PASSWORD: "${REPOLENS_APP_DB_PASSWORD:?set runtime database password}"
+      REPOLENS_MIGRATION_DB_PASSWORD: "${REPOLENS_MIGRATION_DB_PASSWORD:?set migration database password}"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./initialize-production.sql:/docker-entrypoint-initdb.d/01-repolens.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, repolens]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks: [database]
+
+  migrate:
+    <<: *backend
+    command: [python, -m, packages.db.migrate]
+    environment:
+      REPOLENS_ENV: production
+      DATABASE_URL: "postgresql+asyncpg://repolens_migrator:${REPOLENS_MIGRATION_DB_PASSWORD:?set migration database password}@db:5432/repolens"
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [database]
+
+  api:
+    <<: *backend
+    restart: unless-stopped
+    environment:
+      <<: *runtime
+      REPOLENS_QUEUE_CAPACITY: "${REPOLENS_QUEUE_CAPACITY:-32}"
+      REPOLENS_JOB_MAX_ATTEMPTS: "${REPOLENS_JOB_MAX_ATTEMPTS:-3}"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks: [database, frontend, outbound]
+
+  worker:
+    <<: *backend
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    command: [python, -m, services.worker.runner]
+    environment:
+      <<: *runtime
+      REPOLENS_WORKER_CONCURRENCY: "${REPOLENS_WORKER_CONCURRENCY:-1}"
+      REPOLENS_JOB_LEASE_SECONDS: "${REPOLENS_JOB_LEASE_SECONDS:-120}"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -m, services.worker.runner, --health]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks: [database, outbound]
+
+  web:
+    image: repolens-web:local
+    build:
+      context: ../../apps/web
+      dockerfile: ../../infrastructure/docker/frontend.Dockerfile
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/').then(r => {if (!r.ok) process.exit(1)})"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks: [frontend]
+
+  edge:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    depends_on:
+      api: {condition: service_healthy}
+      web: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:${REPOLENS_EDGE_PORT:-8080}:8080"
+    volumes:
+      - ./repolens.nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - type: bind
+        source: "${REPOLENS_HTPASSWD_FILE:?set absolute path to a readable htpasswd file}"
+        target: /etc/nginx/repolens.htpasswd
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [frontend, ingress]
+
+volumes:
+  pg-data:
+
+networks:
+  database: {internal: true}
+  frontend: {internal: true}
+  ingress: {}
+  outbound: {}

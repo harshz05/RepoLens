@@ -1,0 +1,11 @@
+**
+!app/
+!app/**
+!components/
+!components/**
+!package.json
+!package-lock.json
+!next-env.d.ts
+!postcss.config.js
+!tailwind.config.js
+!tsconfig.json

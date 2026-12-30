@@ -254,6 +254,12 @@ The hosted SQLite job passed 147 tests with 12 skipped, and hosted Chromium pass
 
 There is no measured live quota behavior, model-access result, or live quality score. Evidence checks constrain published text and coordinates, while relevance still depends on retrieval and selection. Current application rendering favors inspectable locations and saved facts over free-form explanations. Reindex reserves a transaction and PostgreSQL snapshot lock during provider work. Embedding deadlines are per HTTP operation, and total job time depends on its batch count. The offline reliability and regression gates passed. The credential-gated live gate remains outstanding.
 
+## Batch 6 — Private deployment and release validation
+
+The Compose stack builds Next.js and a shared backend image, starts PostgreSQL 16 with pgvector, and runs a one-shot migration before serving API requests and claiming jobs. Nginx gates the UI and API with shared workspace authentication. Setup, backup and recovery commands are in the [deployment guide](DEPLOYMENT.md).
+
+The deployment workflow exercises the live browser against the production container images, stops the worker to verify durable admission and queue capacity, watches SSE after restart, interrupts the database and checks readiness recovery, and restores a logical backup to a disposable database. Record hosted results separately from local regressions. Docker was unavailable on the Windows development host. No hosted deployment credentials or live Gemini key were available.
+
 ### Interview notes for the audit
 
 - **Atomic publication and recovery solve different problems.** A transaction protects readers from a partial index. Persisted inputs and recoverable claims address a worker disappearing after the request has completed. Demonstrate each by killing the process at different points while an older, readable snapshot exists.

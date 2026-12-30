@@ -1,6 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 
-const api = "http://127.0.0.1:8000/api/v1/repositories";
+const api = process.env.REPOLENS_SMOKE_URL
+  ? new URL("/backend/api/v1/repositories", process.env.REPOLENS_SMOKE_URL).href
+  : "http://127.0.0.1:8000/api/v1/repositories";
 const repositories = [
   { namespace: "pallets/flask", language: "python", suffix: ".py" },
   { namespace: "sindresorhus/ky", language: "typescript", suffix: ".ts" },
@@ -36,6 +38,26 @@ for (const { namespace, language, suffix } of repositories) {
     const run = await ingest(page, namespace, "main", "COMPLETED");
     const base = `${api}/${run.repository_id}`;
     await expect(page.getByText("Active:")).toContainText(namespace);
+    if (process.env.REPOLENS_SMOKE_URL && language === "python") {
+      const search = await page.request.post(`${base}/search`, {
+        data: { query: "Flask", mode: "hybrid", limit: 5 },
+      });
+      expect(search.ok()).toBeTruthy();
+      const results = await search.json();
+      expect(results.version_id).toBe(run.repository_version_id);
+      expect(results.results.length).toBeGreaterThan(0);
+
+      const chat = await page.request.post(`${base}/chat`, { data: { message: "How does Flask handle routing?" } });
+      expect(chat.ok()).toBeTruthy();
+      const answer = await chat.json();
+      expect(answer.generated_by).toBe("evidence_summary");
+      expect(answer.version_id).toBe(run.repository_version_id);
+      expect(answer.citations.length).toBeGreaterThan(0);
+
+      const reindex = await page.request.post(`${base}/reindex`, { timeout: 90_000 });
+      expect(reindex.ok()).toBeTruthy();
+      expect((await reindex.json()).reindexed_chunks).toBeGreaterThan(0);
+    }
     const graphResponse = await page.request.get(`${base}/graph`);
     expect(graphResponse.ok()).toBeTruthy();
     const graph = await graphResponse.json();

@@ -15,8 +15,16 @@ async def run_git(
     *args: str, cwd: Path | None = None, timeout: float,
     input_data: bytes | None = None, output_limit: int | None = None,
 ) -> bytes:
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    config = ()
+    if os.getenv("REPOLENS_ENV") == "production":
+        environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        config = (
+            "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+            "-c", "http.followRedirects=false", "-c", "credential.helper=",
+        )
     process = await asyncio.create_subprocess_exec(
-        "git", *args, cwd=cwd, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        "git", *config, *args, cwd=cwd, env=environment,
         stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
@@ -67,6 +75,8 @@ async def run_git(
         await asyncio.gather(output, return_exceptions=True)
         raise
     if process.returncode:
+        if config:
+            raise GitError(f"Git {args[0]} failed; check repository access and the requested ref")
         message = stderr.decode("utf-8", errors="replace").strip()
         raise GitError(message or f"git {args[0]} failed")
     return stdout

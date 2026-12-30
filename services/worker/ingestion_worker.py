@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -116,6 +117,8 @@ async def run_ingestion_pipeline(
 
     try:
         repo = await session.get(Repository, version.repository_id)
+        if os.getenv("REPOLENS_ENV") == "production" and not validate_github_url(repo.github_url):
+            raise ValueError("The repository remote is not an allowed public HTTPS Git URL")
         version.status = "IN_PROGRESS"
         await progress("CLONING", 10.0, f"Cloning repository {repo.github_url}...")
         temp_dir = Path(tempfile.mkdtemp(prefix=f"repolens_{analysis_run_id}_"))

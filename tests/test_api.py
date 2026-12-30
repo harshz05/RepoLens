@@ -37,3 +37,18 @@ async def test_cors_rejects_unlisted_origin():
         assert "access-control-allow-origin" not in bad.headers
         ok = await client.get("/", headers={"Origin": "http://localhost:3000"})
         assert ok.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+@pytest.mark.asyncio
+async def test_readiness_distinguishes_database_failure_from_liveness(monkeypatch):
+    async def unavailable():
+        raise RuntimeError("private connection details")
+
+    monkeypatch.setattr("apps.api.app.main.check_database", unavailable)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/health/live")).json() == {"status": "alive", "scope": "api_process"}
+        response = await client.get("/health/ready")
+        assert response.status_code == 503
+        assert response.json() == {"status": "unavailable", "scope": "api_database"}
+        assert len(response.headers["X-Request-ID"]) == 32
+        assert (await client.get("/")).status_code == 503

@@ -94,3 +94,57 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Run browser regressions
         run: npm run test:e2e
+
+  production-compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      REPOLENS_DEPLOYMENT_TEST_PROJECT: repolens-ci
+      REPOLENS_SMOKE_URL: http://127.0.0.1:8080
+      REPOLENS_SMOKE_USER: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Prepare disposable configuration
+        run: |
+          umask 077
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          echo "REPOLENS_SMOKE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "REPOLENS_DEPLOYMENT_TEST_ENV=$RUNNER_TEMP/repolens.env" >> "$GITHUB_ENV"
+          printf 'release:%s\n' "$(printf '%s\n' "$password" | openssl passwd -apr1 -stdin)" > "$RUNNER_TEMP/repolens.htpasswd"
+          chmod 644 "$RUNNER_TEMP/repolens.htpasswd"
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)"
+            echo "REPOLENS_APP_DB_PASSWORD=$(openssl rand -hex 32)"
+            echo "REPOLENS_MIGRATION_DB_PASSWORD=$(openssl rand -hex 32)"
+            echo "REPOLENS_HTPASSWD_FILE=$RUNNER_TEMP/repolens.htpasswd"
+            echo "REPOLENS_QUEUE_CAPACITY=1"
+            echo "GEMINI_API_KEY="
+          } > "$RUNNER_TEMP/repolens.env"
+      - name: Build and start the deployment
+        run: |
+          docker compose -p "$REPOLENS_DEPLOYMENT_TEST_PROJECT" --env-file "$REPOLENS_DEPLOYMENT_TEST_ENV" -f infrastructure/docker/compose.production.yml up --build -d --wait --wait-timeout 240
+      - name: Check recovery, admission and streaming through the edge
+        run: bash infrastructure/docker/validate-production.sh operational
+      - name: Install browser
+        working-directory: apps/web
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: Exercise the deployed browser and API
+        working-directory: apps/web
+        run: npx playwright test --config=playwright.live.config.ts
+      - name: Validate roles, repeated migration and backup restore
+        run: bash infrastructure/docker/validate-production.sh backup
+      - name: Inspect failed stack
+        if: failure()
+        run: |
+          docker compose -p "$REPOLENS_DEPLOYMENT_TEST_PROJECT" --env-file "$REPOLENS_DEPLOYMENT_TEST_ENV" -f infrastructure/docker/compose.production.yml ps -a
+          docker compose -p "$REPOLENS_DEPLOYMENT_TEST_PROJECT" --env-file "$REPOLENS_DEPLOYMENT_TEST_ENV" -f infrastructure/docker/compose.production.yml logs --no-color --tail=60 api worker web edge migrate
+      - name: Remove disposable stack and data
+        if: always()
+        run: |
+          docker compose -p "$REPOLENS_DEPLOYMENT_TEST_PROJECT" --env-file "$REPOLENS_DEPLOYMENT_TEST_ENV" -f infrastructure/docker/compose.production.yml down -v

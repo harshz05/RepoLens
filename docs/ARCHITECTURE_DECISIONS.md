@@ -56,6 +56,7 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - [ADR-038: Use Database Leases for Durable Jobs and Progress](#adr-038-use-database-leases-for-durable-jobs-and-progress)
 - [ADR-039: Project and Bound Lexical Retrieval](#adr-039-project-and-bound-lexical-retrieval)
 - [ADR-040: Render Answers from Validated Evidence Selections](#adr-040-render-answers-from-validated-evidence-selections)
+- [ADR-041: Deploy a Private Workspace with Explicit Schema Ownership](#adr-041-deploy-a-private-workspace-with-explicit-schema-ownership)
 
 ### Appendix
 - [Milestone 2 Technical Debt / Known Limitations](#milestone-2-technical-debt--known-limitations)
@@ -700,6 +701,24 @@ This document serves as the permanent engineering decision log for **RepoLens**.
 - **Operational consequence** — No schema migration is needed for the additive chat provenance fields. The provider key travels in a header. Timeouts, retries and application fallback are bounded independently of citation validation.
 - **Paths** — [Generation](../packages/code_intel/gemini.py) · [Prompt boundaries](../packages/code_intel/rag/prompt_builder.py) · [Ordinary chat](../packages/code_intel/rag/service.py) · [Change impact](../packages/code_intel/impact/explanation.py)
 - **Interview explanation** — “A link proves where an excerpt came from. I let the model choose evidence and had the server render it, so a valid ID cannot turn an invented statement into a verified fact.”
+
+---
+
+### ADR-041: Deploy a Private Workspace with Explicit Schema Ownership
+
+**Status** Accepted for the single-host deployment.
+
+**Context and problem** Development started its database separately and the API and worker attempted schema initialization at startup. Exposing the existing unauthenticated application ports would also expose indexed source and job submission.
+
+**Chosen solution** Run a PostgreSQL-backed Compose stack behind a loopback-bound Nginx listener with workspace authentication. Run a separate schema-owner migration before starting the API and worker under the runtime role. Browser API traffic shares the frontend origin and uses unbuffered SSE.
+
+**Why and alternatives** Exposing the application ports would require separate browser origins and an application identity boundary. Adding per-user authorization would extend the product beyond one trusted workspace. Continuing startup migrations would require granting schema ownership or equivalent privileges to every API and worker instance. The existing PostgreSQL queue already coordinates claim, progress and recovery, so introducing Redis would add a new failure mode without taking over any required responsibility.
+
+**Implementation** `infrastructure/docker/compose.production.yml` gates startup on PostgreSQL and the migration. `initialize-production.sql` establishes roles and default grants. `packages/db/migrate.py` invokes the existing migration and restricts revision writes. `packages/db/session.py` checks the runtime schema. `apps/api/app/main.py` separates process liveness from database readiness. `services/worker/runner.py` drains active leases on termination and exposes a local readiness probe.
+
+**Trade-offs and consequences** Operators manage host access, TLS or tunneling, secrets, backups and Docker privileges. The shared edge credential gives workspace-wide access. API and worker can scale as separate processes against the durable queue, subject to host capacity, database connections and serialized admission. The single database remains a failure domain. Reconsider when deploying to multiple trust domains, when availability requires failover, or when recovery objectives require point-in-time recovery.
+
+**Interview explanation** A startup dependency orders the rollout, a migration role owns DDL, and a runtime readiness query tells an operator whether an already running process can work. A health check can fail without losing durable jobs. A lease and atomic publication protect recovery after the process exits.
 
 ---
 

@@ -2,6 +2,12 @@
 
 One entry per shipped commit/sprint, newest first.
 
+## M6 Batch 6 — Private deployment and operational validation
+
+- Package the frontend, API, migration and durable worker for a loopback-bound authenticated Compose deployment.
+- Separate schema ownership from runtime PostgreSQL permissions and expose scoped health and structured request and job logs.
+- Add graceful worker draining and a production-stack browser, recovery and database restore gate.
+
 ## M6 Batch 5 — AI reliability and grounding
 
 - Validate provider responses and cap retryable failures while preserving embedding provenance.

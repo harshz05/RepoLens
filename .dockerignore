@@ -1,0 +1,12 @@
+**
+!requirements.txt
+!apps/
+!apps/api/
+!apps/api/**
+!packages/
+!packages/**
+!services/
+!services/worker/
+!services/worker/**
+**/__pycache__/
+**/.env*

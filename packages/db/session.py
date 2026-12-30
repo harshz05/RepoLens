@@ -1,17 +1,38 @@
+import asyncio
 import os
 from typing import AsyncGenerator
 from sqlalchemy import Connection, inspect
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, AsyncSession, async_sessionmaker
 from packages.db.models import Base
 from packages.db.snapshot_migration import allow_repeat_snapshots
-from packages.db.postgres_migration import migrate_postgres
+from packages.db.postgres_migration import SCHEMA_REVISION, migrate_postgres
 from packages.db.job_migration import initialize_job_queue
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./repolens_dev.db")
+def production() -> bool:
+    return os.getenv("REPOLENS_ENV") == "production"
+
+
+def database_url() -> str:
+    url = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./repolens_dev.db")
+    if production():
+        try:
+            parsed = make_url(url)
+        except ArgumentError:
+            raise RuntimeError("Invalid production DATABASE_URL") from None
+        if (parsed.drivername != "postgresql+asyncpg" or not parsed.host or not parsed.database
+                or parsed.username not in {"repolens_app", "repolens_migrator"}
+                or not parsed.password or parsed.password.startswith("replace-")):
+            raise RuntimeError("Production requires an authenticated RepoLens PostgreSQL role")
+    return url
+
+
+DATABASE_URL = database_url()
 
 # If sqlite, set connect_args
 connect_args = {}
-if "sqlite" in DATABASE_URL:
+if make_url(DATABASE_URL).get_backend_name() == "sqlite":
     connect_args = {"check_same_thread": False}
 
 engine = create_async_engine(
@@ -19,6 +40,7 @@ engine = create_async_engine(
     echo=False,
     future=True,
     connect_args=connect_args,
+    hide_parameters=True,
 )
 
 AsyncSessionLocal = async_sessionmaker(
@@ -31,6 +53,32 @@ AsyncSessionLocal = async_sessionmaker(
 
 async def init_db() -> None:
     await initialize_database(engine)
+
+
+async def check_database() -> None:
+    async with asyncio.timeout(3), engine.connect() as conn:
+        if conn.dialect.name != "postgresql":
+            await conn.exec_driver_sql("SELECT 1")
+            return
+        ready = await conn.exec_driver_sql(f"""
+            SELECT (SELECT max(revision) FROM repolens_schema_revisions) = {SCHEMA_REVISION}
+                AND to_regtype('vector') IS NOT NULL
+                AND has_table_privilege(current_user, 'background_jobs', 'SELECT')
+        """)
+        if not ready.scalar_one():
+            raise RuntimeError("RepoLens PostgreSQL schema is not ready")
+
+
+async def start_runtime() -> None:
+    if not production():
+        await init_db()
+        return
+    if make_url(DATABASE_URL).username != "repolens_app":
+        raise RuntimeError("Production API and worker require the runtime database role")
+    try:
+        await check_database()
+    except Exception:
+        raise RuntimeError("PostgreSQL is unavailable or the RepoLens schema needs migration") from None
 
 
 async def initialize_database(database_engine: AsyncEngine) -> None:

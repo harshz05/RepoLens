@@ -896,6 +896,8 @@ Batch 4 uses scoped, projected queries for lexical retrieval. Exact matching joi
 
 Batch 5 separates hosted evidence selection from answer rendering. Ordinary chat sends validated indexed chunks and impact chat sends validated report facts. The server renders only the selected evidence and provides a labeled local summary on provider failure. Vector writes retain their provider, model and dimension contract. [AI validation](M6_READINESS.md#batch-5-ai-reliability-and-grounding) · [ADR-040](ARCHITECTURE_DECISIONS.md#adr-040-render-answers-from-validated-evidence-selections)
 
+Batch 6 packages a private, single-host deployment. An authenticated loopback Nginx listener serves Next.js and forwards same-origin API and SSE calls. The API and durable worker share PostgreSQL, operate under a runtime role, and start after a one-shot schema migration. Liveness, database readiness and worker readiness report different scopes. Use the deployment guide for Compose startup, trust boundaries, backup and recovery procedures. [Deployment guide](DEPLOYMENT.md) · [ADR-041](ARCHITECTURE_DECISIONS.md#adr-041-deploy-a-private-workspace-with-explicit-schema-ownership)
+
 ---
 
 ## 20. Engineering Tradeoffs & Architectural Rationale
