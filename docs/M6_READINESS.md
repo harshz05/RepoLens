@@ -258,7 +258,26 @@ There is no measured live quota behavior, model-access result, or live quality s
 
 The Compose stack builds Next.js and a shared backend image, starts PostgreSQL 16 with pgvector, and runs a one-shot migration before serving API requests and claiming jobs. Nginx gates the UI and API with shared workspace authentication. Setup, backup and recovery commands are in the [deployment guide](DEPLOYMENT.md).
 
-The deployment workflow exercises the live browser against the production container images, stops the worker to verify durable admission and queue capacity, watches SSE after restart, interrupts the database and checks readiness recovery, and restores a logical backup to a disposable database. Record hosted results separately from local regressions. Docker was unavailable on the Windows development host. No hosted deployment credentials or live Gemini key were available.
+The deployment workflow builds the production container images and checks authentication, durable queue admission, SSE after worker restart and API readiness through a database restart. It runs the live browser against the stack and restores a logical backup into a separate database. Docker was unavailable on the Windows development host. No hosting access or live Gemini key was available.
+
+### Local release checks
+
+Windows, Python 3.12.4, Node 22.18.0 and Chrome. SQLite was in memory for backend regressions and a disposable file for the browser smoke. The browser smoke used actual Next.js, FastAPI and worker processes with public GitHub repositories and local embeddings.
+
+| Command | Observed result |
+| --- | --- |
+| `python -B -m pytest -p no:cacheprovider -p asyncio -q`, with `DATABASE_URL=sqlite+aiosqlite:///:memory:`, empty `GEMINI_API_KEY` and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` | 154 passed, 12 PostgreSQL-only tests skipped, 121.01 seconds. Includes readiness during database errors and worker draining. |
+| `npm.cmd run build` from `apps/web` | Next.js production build passed. |
+| `node_modules\.bin\tsc.cmd --noEmit --incremental false` from `apps/web` | Passed. |
+| `npm.cmd run test:e2e -- --workers=2` from `apps/web`, with `PLAYWRIGHT_CHANNEL=chrome` | 11 passed in 24.3 seconds. |
+| `npm.cmd exec -- playwright test --config=playwright.live.config.ts` from `apps/web`, with `PLAYWRIGHT_CHANNEL=chrome` and `REPOLENS_SMOKE_DB` pointing at a fresh file | 5 passed in 4.8 minutes. |
+| `bash -n infrastructure/docker/validate-production.sh` | Smoke script syntax passed. |
+
+The live browser verified ingestion progress, graph and exact source navigation, audits covering all 224 Flask files and 114 ky files in the fixtures, failed clone recovery with the previous snapshot preserved, and two comparisons with source-linked offline impact explanations. The local suite used SQLite and bypassed the production reverse proxy.
+
+### Hosted release checks
+
+The initial Batch 6 implementation is `6d65152`. The [initial GitHub Actions run](https://github.com/harshz05/RepoLens/actions/runs/52786442116) remained queued during local validation. Follow-up review corrected the Nginx upstream assignment order before its URI rewrite. PostgreSQL integration on the release revision, container build and startup, the PostgreSQL outage drill and backup/restore remain release gates until a run records results. The single-host deployment has no public URL. Live Gemini remains credential-gated.
 
 ### Interview notes for the audit
 
